@@ -177,12 +177,22 @@ footer .msg{color:var(--accent)}
   #doc{max-width:none; padding:0}
   .tblwrap{max-height:none; overflow:visible}
 }
+
+/* 自动保存状态 */
+#saveState{font-size:12px; white-space:nowrap}
+#saveState[data-kind="ok"]{color:var(--accent)}
+#saveState[data-kind="dirty"]{color:var(--fg2)}
+#saveState[data-kind="warn"]{color:#c4633c}
+/* 最近打开 */
+#recentBox{display:flex; flex-wrap:wrap; gap:8px; justify-content:center; max-width:76vw}
+#recentBox .lab{width:100%; text-align:center; font-size:12px; color:var(--fg2)}
 </style>
 </head>
 <body>
 
 <header>
   <span class="file"><span class="dot">●</span> <span id="fname">未打开文件</span></span>
+  <span id="saveState" class="hint"></span>
 
   <div class="grp">
     <button id="btnOpen" title="Ctrl+O">打开</button>
@@ -282,6 +292,125 @@ const fsWrite = async (p, text) => {
     headers: { path: encodeURIComponent(p), options: JSON.stringify({}) }
   });
 };
+
+/* ───────── 自动保存 & 最近文件 ───────── */
+const RECENT_KEY = 'mdEditor.recent';
+let AUTO_ON = true;
+let autosaveTimer = null, stateTimer = null;
+
+function readRecent(){
+  try { const r = JSON.parse(localStorage.getItem(RECENT_KEY) || '[]'); return Array.isArray(r) ? r : []; }
+  catch(e){ return []; }
+}
+function pushRecent(path, name){
+  if (!path || !TAURI) return;
+  const list = readRecent().filter(x => x && x.path !== path);
+  list.unshift({ path: path, name: name, ts: Date.now() });
+  try { localStorage.setItem(RECENT_KEY, JSON.stringify(list.slice(0, 12))); } catch(e){}
+}
+function setState(text, kind){
+  const el = $('#saveState');
+  if (!el) return;
+  el.textContent = text || '';
+  if (kind) el.dataset.kind = kind; else delete el.dataset.kind;
+  clearTimeout(stateTimer);
+  if (kind === 'ok') stateTimer = setTimeout(() => { el.textContent = ''; }, 5000);
+  if (kind === 'dirty') stateTimer = setTimeout(() => { if (el.dataset.kind === 'dirty') { el.textContent = ''; delete el.dataset.kind; } }, 8000);
+}
+
+/* 内容发生改动时统一入口 */
+function markDirty(){
+  if (!TAURI) return;
+  if (!FILE_PATH){ setState('改了但没存到文件', 'warn'); return; }
+  setState('未保存…', 'dirty');
+  if (!AUTO_ON) return;
+  clearTimeout(autosaveTimer);
+  autosaveTimer = setTimeout(() => { doAutosave(); }, 1200);
+}
+
+async function writePath(p, text){
+  if (String(p).indexOf('content://') === 0) await fsWrite(p, text);
+  else await TAURI.core.invoke('write_text_file', { path: p, contents: text });
+}
+
+async function doAutosave(){
+  if (!TAURI || !FILE_PATH) return;
+  if (window.__autosaveBusy) return;
+  window.__autosaveBusy = true;
+  try {
+    await writePath(FILE_PATH, LINES.join('\n'));
+    const d = new Date();
+    const hm = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
+    setState('已自动保存 ' + hm, 'ok');
+  } catch(e){
+    setState('自动保存失败', 'warn');
+  } finally {
+    window.__autosaveBusy = false;
+  }
+}
+
+/* 打开某条最近记录 */
+async function openPath(p, name){
+  let text;
+  if (String(p).indexOf('content://') === 0) text = await fsRead(p);
+  else text = await TAURI.core.invoke('read_text_file', { path: p });
+  FILE_PATH = p;
+  FILE_HANDLE = null;
+  loadText(text, name || baseName(p));
+  setState('', '');
+}
+
+/* 空状态下展示最近文件 */
+function showRecent(){
+  const box = $('#empty');
+  if (!box) return;
+  const list = readRecent().slice(0, 6);
+  let el = document.getElementById('recentBox');
+  if (!el){
+    el = document.createElement('div');
+    el.id = 'recentBox';
+    box.appendChild(el);
+  }
+  if (!list.length){ el.innerHTML = ''; return; }
+  el.innerHTML = '<span class="lab">最近打开</span>' + list.map((x, i) =>
+    '<button data-recent="' + i + '" title="' + esc(String(x.path)).replace(/"/g,'') + '">' + esc(String(x.name || '未命名.md')) + '</button>'
+  ).join('');
+  el.querySelectorAll('[data-recent]').forEach(b => {
+    b.onclick = async () => {
+      const item = list[+b.dataset.recent];
+      try { await openPath(item.path, item.name); toast('已打开 ' + (item.name || '')); }
+      catch(e){ toast('打不开了，可能已移动或没权限'); }
+    };
+  });
+}
+
+/* 启动时自动恢复上次的文件（仅 Tauri 端） */
+async function restoreLast(){
+  if (!TAURI) return;
+  const list = readRecent();
+  if (!list.length) return;
+  for (let i = 0; i < Math.min(list.length, 3); i++){
+    try { await openPath(list[i].path, list[i].name); return; }
+    catch(e){ /* 试下一条 */ }
+  }
+  showRecent();
+}
+
+/* 安卓：接收「分享/用其他应用打开」进来的文件 */
+async function checkShared(){
+  if (!TAURI || !IS_ANDROID) return;
+  let p = null;
+  try { p = await TAURI.core.invoke('take_shared_file'); } catch(e){ return; }
+  if (!p) return;
+  try {
+    const text = await TAURI.core.invoke('read_text_file', { path: p });
+    FILE_PATH = p;
+    FILE_HANDLE = null;
+    loadText(text, '分享的脚本.md');
+    pushRecent(p, '分享的脚本.md');
+    toast('已打开分享的文件');
+  } catch(e){ toast('分享的文件读取失败'); }
+}
 
 /* ───────── 状态 ───────── */
 let LINES = [];            // 源码行
@@ -499,6 +628,8 @@ async function openFile(){
       FILE_PATH = p;
       FILE_HANDLE = null;
       loadText(text, baseName(p));
+      pushRecent(p, baseName(p));
+      setState('', '');
       return;
     }catch(e){
       toast('原生打开失败，改用页面方式：' + (e && e.message ? e.message : e));
@@ -542,6 +673,8 @@ async function saveFile(){
       } else {
         await TAURI.core.invoke('write_text_file', { path: p, contents: text });
       }
+      pushRecent(p, FILE_NAME);
+      setState('已保存', 'ok');
       toast('已保存到 ' + FILE_NAME);
       return;
     }catch(e){
@@ -644,6 +777,7 @@ function writeCell(ln, co, val){
   $('#src').value = LINES.join('\n');
   BLOCKS = parseBlocks(LINES);
   updateStat();
+  markDirty();
 }
 
 /* ───────── 删行 / 撤销 ───────── */
@@ -670,6 +804,7 @@ function deleteRow(ln){
   if (UNDO.length > 40) UNDO.shift();
   LINES.splice(ln, 1);
   rebuild();
+  markDirty();
   toast('已删 1 行：' + labelOf(UNDO[UNDO.length-1].text) + '　（Ctrl+Z 撤销）');
 }
 
@@ -678,6 +813,7 @@ function undoDelete(){
   const u = UNDO.pop();
   LINES.splice(u.line, 0, u.text);
   rebuild();
+  markDirty();
   toast('已恢复：' + labelOf(u.text));
 }
 
@@ -768,6 +904,7 @@ $('#src').addEventListener('input', () => {
     $('#doc').scrollTop = st;
   }, 380);
   updateStat();
+  markDirty();
 });
 
 /* 目录跳转 */
@@ -842,6 +979,13 @@ if (!SAMPLE) $('#btnDemo').style.display = 'none';
 updateStat();
 if (SAMPLE && /[?&]demo=1/.test(location.search)){
   loadText(SAMPLE, '示例.md');
+}
+
+/* 启动：恢复上次打开的文件 / 接收分享进来的文件 */
+restoreLast();
+if (IS_ANDROID){
+  checkShared();
+  setInterval(checkShared, 2500);
 }
 })();
 </script>

@@ -67,6 +67,28 @@ jobs:
           sed -i 's#<string name="app_name">.*</string>#<string name="app_name">脚本编辑器</string>#' src-tauri/gen/android/app/src/main/res/values/strings.xml
           sed -i 's#<string name="main_activity_title">.*</string>#<string name="main_activity_title">脚本编辑器</string>#' src-tauri/gen/android/app/src/main/res/values/strings.xml
 
+      - name: Apply Android overrides (MainActivity + share intent)
+        # gen/android 是 init 现生成的，仓库里只存覆盖用的两个文件，这里拷进去
+        run: |
+          set -e
+          PKG_DIR="src-tauri/gen/android/app/src/main/java/com/youfeat/scripteditor"
+          if [ ! -d "$PKG_DIR" ]; then
+            echo "找不到包目录，实际生成的位置："
+            find src-tauri/gen/android/app/src/main/java -name "MainActivity.kt"
+            exit 1
+          fi
+          cp android/MainActivity.kt "$PKG_DIR/MainActivity.kt"
+          python3 - <<'PY'
+          import pathlib
+          m = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
+          s = m.read_text(encoding="utf-8")
+          frag = pathlib.Path("android/AndroidManifest.intent.xml").read_text(encoding="utf-8")
+          if "android.intent.action.SEND" not in s:
+              s = s.replace("</activity>", frag + "        </activity>", 1)
+              m.write_text(s, encoding="utf-8")
+          print(s)
+          PY
+
       - name: Prepare signing key
         # 有 secrets 用正式 keystore，没有就临时生成一个，保证产出的 APK 能直接安装
         # 注意：不改 gen/android 里的 Gradle 脚本（AGP 9 的 Kotlin DSL 校验很严），改为构建完用 apksigner 签
