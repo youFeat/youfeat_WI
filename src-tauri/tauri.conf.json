@@ -1,0 +1,46 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "ScriptEditor",
+  "version": "0.1.0",
+  "identifier": "com.youfeat.scripteditor",
+  "build": {
+    "frontendDist": "../src"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "main",
+        "title": "脚本编辑器 · 本地 Markdown",
+        "width": 1360,
+        "height": 860,
+        "minWidth": 960,
+        "minHeight": 640,
+        "center": true,
+        "dragDropEnabled": false
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": "all",
+    "publisher": "youfeat",
+    "copyright": "Copyright © 2026 youfeat",
+    "category": "Productivity",
+    "shortDescription": "本地 Markdown 脚本编辑器",
+    "longDescription": "把 .md 脚本丢进来直接改：源码与排版并排、表格铺满屏宽、表头与镜号列常驻，双击单元格即改，Ctrl+S 写回原文件。",
+    "android": {
+      "minSdkVersion": 24
+    },
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ]
+  }
+}
