@@ -69,13 +69,13 @@ jobs:
 
       - name: Prepare signing key
         # 有 secrets 用正式 keystore，没有就临时生成一个，保证产出的 APK 能直接安装
+        # 注意：不改 gen/android 里的 Gradle 脚本（AGP 9 的 Kotlin DSL 校验很严），改为构建完用 apksigner 签
         env:
           ANDROID_KEY_BASE64: ${{ secrets.ANDROID_KEY_BASE64 }}
           ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
           ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
         run: |
           set -e
-          cd src-tauri/gen/android
           if [ -n "$ANDROID_KEY_BASE64" ]; then
             printf '%s' "$ANDROID_KEY_BASE64" | base64 -d > "$RUNNER_TEMP/release.jks"
             ALIAS="$ANDROID_KEY_ALIAS"
@@ -88,47 +88,32 @@ jobs:
               -storepass "$PASS" -keypass "$PASS" \
               -dname "CN=ScriptEditor, OU=CI, O=youfeat, L=Xining, S=Qinghai, C=CN"
           fi
-          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$ALIAS" "$PASS" "$RUNNER_TEMP/release.jks" > keystore.properties
-          python3 - <<'PY'
-          import re
-          from pathlib import Path
-
-          p = Path("app/build.gradle.kts")
-          s = p.read_text(encoding="utf-8")
-
-          block = """android {
-              signingConfigs {
-                  create("release") {
-                      val keystorePropertiesFile = rootProject.file("keystore.properties")
-                      val keystoreProperties = java.util.Properties()
-                      if (keystorePropertiesFile.exists()) {
-                          keystoreProperties.load(java.io.FileInputStream(keystorePropertiesFile))
-                      }
-                      keyAlias = keystoreProperties["keyAlias"] as String
-                      keyPassword = keystoreProperties["password"] as String
-                      storeFile = file(keystoreProperties["storeFile"] as String)
-                      storePassword = keystoreProperties["password"] as String
-                  }
-              }
-          """
-
-          if "signingConfigs {" not in s:
-              s = s.replace("android {", block, 1)
-          if "signingConfig = signingConfigs" not in s:
-              s = re.sub(r'(getByName\("release"\)\s*\{)', r'\1\n        signingConfig = signingConfigs.getByName("release")', s, count=1)
-
-          p.write_text(s, encoding="utf-8")
-          print("gradle signing config patched")
-          PY
+          echo "KEY_ALIAS=$ALIAS" >> "$GITHUB_ENV"
+          echo "KEY_PASS=$PASS" >> "$GITHUB_ENV"
+          echo "KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
 
       - name: Build APK
         run: npx tauri android build --apk --ci
+
+      - name: Sign APKs
+        run: |
+          set -e
+          mkdir -p dist
+          BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+          find src-tauri/gen/android/app/build/outputs/apk -name "*.apk" -print | while read -r apk; do
+            n=$(basename "$apk")
+            "$BT/zipalign" -p -f 4 "$apk" "dist/$n"
+            "$BT/apksigner" sign --ks "$KEYSTORE" --ks-key-alias "$KEY_ALIAS" \
+              --ks-pass "pass:$KEY_PASS" --key-pass "pass:$KEY_PASS" "dist/$n"
+            echo "signed: dist/$n"
+          done
+          ls -lh dist
 
       - name: Upload APK
         uses: actions/upload-artifact@v4
         with:
           name: ScriptEditor-apk
           path: |
-            src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+            dist/*.apk
             src-tauri/gen/android/app/build/outputs/bundle/**/*.aab
           if-no-files-found: error
