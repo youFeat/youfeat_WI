@@ -33,7 +33,7 @@ fn take_shared_file() -> Option<String> {
 
 /// 给安卓 MainActivity 的 native 方法提供实现
 #[cfg(target_os = "android")]
-#[no_mangle]
+#[unsafe(no_mangle)]
 pub extern "system" fn Java_com_youfeat_scripteditor_MainActivity_notifySharedPath<'local>(
     mut env: jni::JNIEnv<'local>,
     _this: jni::objects::JObject<'local>,
