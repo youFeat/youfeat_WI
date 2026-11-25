@@ -39,10 +39,14 @@ jobs:
 
       - name: Setup Android SDK
         uses: android-actions/setup-android@v3
+        with:
+          # 默认 packages 里有已经被 Google 下架的 "tools"，会直接失败，这里只装 platform-tools
+          packages: 'platform-tools'
+          accept-android-sdk-licenses: true
 
       - name: Install SDK packages and NDK
         run: |
-          yes | sdkmanager --licenses > /dev/null
+          yes | sdkmanager --licenses > /dev/null 2>&1 || true
           sdkmanager --install \
             "platform-tools" \
             "platforms;android-35" \
