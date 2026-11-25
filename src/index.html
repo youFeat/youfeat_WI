@@ -152,6 +152,10 @@ body.light #doc strong{color:#000}
 .cell[data-line]:hover{outline:1px dashed rgba(200,164,106,.5); outline-offset:-1px}
 .cell.editing{background:var(--bg)!important; outline:2px solid var(--accent); outline-offset:-2px; color:var(--fg)}
 .cell.editing{font-family:"Cascadia Mono",Consolas,monospace; font-size:13px; white-space:pre-wrap}
+/* 预览里可以直接改的正文：标题 / 段落 / 引用 / 列表项 */
+#doc .ed{cursor:text; border-radius:3px}
+#doc .ed:hover{background:rgba(127,127,127,.14)}
+#doc .ed.editing{background:var(--bg)!important; outline:2px solid var(--accent); outline-offset:2px; box-shadow:none}
 
 /* A4 对照 */
 body.paper #doc{
@@ -261,7 +265,7 @@ footer .msg{color:var(--accent)}
 <footer>
   <span class="grow" id="stat">—</span>
   <span class="msg" id="msg"></span>
-  <span class="hint">双击单元格改 · 悬停行首 × 删行 · Ctrl+Z 撤销 · Ctrl+S 保存</span>
+  <span class="hint">双击任意文字或单元格改 · 悬停行首 × 删行 · Ctrl+Z 撤销 · Ctrl+S 保存</span>
 </footer>
 
 <script>
@@ -463,12 +467,12 @@ function parseBlocks(lines){
     if (RE_HR.test(raw)){ out.push({t:'hr'}); i++; continue; }
 
     const h = raw.match(RE_H);
-    if (h){ out.push({t:'h', lv:h[1].length, txt:h[2].trim()}); i++; continue; }
+    if (h){ out.push({t:'h', lv:h[1].length, txt:h[2].trim(), line:i}); i++; continue; }
 
     if (RE_QUOTE.test(raw)){
       const ls = [];
       while (i < lines.length && RE_QUOTE.test(lines[i])){
-        ls.push(lines[i].replace(/^\s{0,3}>\s?/, ''));
+        ls.push({ txt: lines[i].replace(/^\s{0,3}>\s?/, ''), line: i });
         i++;
       }
       out.push({t:'q', lines:ls});
@@ -501,10 +505,10 @@ function parseBlocks(lines){
     while (i < lines.length && lines[i].trim()
         && !RE_H.test(lines[i]) && !RE_TBL.test(lines[i])
         && !RE_QUOTE.test(lines[i]) && !RE_HR.test(lines[i]) && !RE_LIST.test(lines[i])){
-      ps.push(lines[i].trim());
+      ps.push({ txt: lines[i].trim(), line: i });
       i++;
     }
-    if (ps.length) out.push({t:'p', txt: ps.join(' ')});
+    if (ps.length) out.push({t:'p', txt: ps.map(x => x.txt).join(' '), lines: ps});
   }
   return out;
 }
@@ -566,18 +570,21 @@ function renderDoc(){
   for (const b of BLOCKS){
     if (b.t === 'h'){
       const id = 'sec'+(secNo++);
-      html += '<h'+b.lv+' id="'+id+'">'+inline(b.txt)+'</h'+b.lv+'>';
+      html += '<h'+b.lv+' id="'+id+'" class="ed" data-line="'+b.line+'" data-kind="h" data-lv="'+b.lv+'">'+inline(b.txt)+'</h'+b.lv+'>';
       if (b.lv <= 3){
         toc += '<a class="lv'+b.lv+'" data-id="'+id+'">'+esc(b.txt)+'</a>';
       }
     } else if (b.t === 'hr'){
       html += '<hr>';
     } else if (b.t === 'p'){
-      html += '<p>'+inline(b.txt)+'</p>';
+      html += '<p>' + b.lines.map(x =>
+        '<span class="ed" data-line="'+x.line+'" data-kind="p">'+inline(x.txt)+'</span>').join(' ') + '</p>';
     } else if (b.t === 'q'){
-      html += '<div class="quote">'+b.lines.map(l => l.trim() ? '<p>'+inline(l)+'</p>' : '').join('')+'</div>';
+      html += '<div class="quote">'+b.lines.map(l => l.txt.trim()
+        ? '<p class="ed" data-line="'+l.line+'" data-kind="q">'+inline(l.txt)+'</p>' : '').join('')+'</div>';
     } else if (b.t === 'list'){
-      html += '<ul>'+b.items.map(it => '<li>'+inline(it.txt)+'</li>').join('')+'</ul>';
+      html += '<ul>'+b.items.map(it =>
+        '<li class="ed" data-line="'+it.line+'" data-kind="li">'+inline(it.txt)+'</li>').join('')+'</ul>';
     } else if (b.t === 'tbl'){
       html += CARD_MODE ? renderCards(b) : renderTable(b);
     }
@@ -724,18 +731,24 @@ function download(text){
   toast('已下载一份副本到「下载」文件夹，需要的话手动覆盖原文件');
 }
 
-/* ───────── 单元格编辑 ───────── */
-let editingEl = null, editingRaw = '';
+/* ───────── 正文编辑（表格单元格 / 标题 / 段落 / 引用 / 列表） ───────── */
+let editingEl = null, editingRaw = '', editingCell = false;
 
 function beginEdit(el){
   if (editingEl) commitEdit();
-  const ln = +el.dataset.line, co = +el.dataset.col;
+  const ln = +el.dataset.line;
   if (!LINES[ln]) return;
-  const cells = splitCells(LINES[ln]);
-  editingRaw = cells[co] != null ? cells[co] : '';
   editingEl = el;
+  editingCell = el.dataset.col != null && el.dataset.col !== '';
   el.classList.add('editing');
-  el.textContent = editingRaw;
+  if (editingCell){
+    const cells = splitCells(LINES[ln]);
+    const co = +el.dataset.col;
+    editingRaw = cells[co] != null ? cells[co] : '';
+    el.textContent = editingRaw;
+  } else {
+    editingRaw = el.textContent;
+  }
   el.contentEditable = 'true';
   el.focus();
   const r = document.createRange();
@@ -746,27 +759,58 @@ function beginEdit(el){
 
 function commitEdit(){
   if (!editingEl) return;
-  const el = editingEl; editingEl = null;
+  const el = editingEl, ln = +el.dataset.line;
+  editingEl = null;
   el.contentEditable = 'false';
   el.classList.remove('editing');
-  const val = el.textContent.replace(/\n+/g, ' ').trim();
-  if (val !== editingRaw){ writeCell(+el.dataset.line, +el.dataset.col, val); }
-  // 重画这一格（保留行内格式）
-  el.innerHTML = val ? inline(val) : '';
-  if (+el.dataset.col === 0 && el.closest('tr, .card')){
-    el.insertAdjacentHTML('afterbegin', delBtn(+el.dataset.line));
+  const val = el.textContent.replace(/\s*\n\s*/g, ' ').trim();
+
+  if (editingCell){
+    if (val !== editingRaw){ writeCell(ln, +el.dataset.col, val); }
+    // 重画这一格（保留行内格式）
+    el.innerHTML = val ? inline(val) : '';
+    if (+el.dataset.col === 0 && el.closest('tr, .card')){
+      el.insertAdjacentHTML('afterbegin', delBtn(ln));
+    }
+    return;
   }
+
+  if (val === editingRaw) return;   // 没改就不重画，保住原来的行内格式
+
+  const kind = el.dataset.kind;
+  let src = val;
+  if (kind === 'h') src = '#'.repeat(+el.dataset.lv || 1) + ' ' + val;
+  else if (kind === 'q') src = '> ' + val;
+  else if (kind === 'li'){
+    const m = (LINES[ln] || '').match(/^\s{0,3}([*+-])\s+/);
+    src = (m ? m[1] : '-') + ' ' + val;
+  }
+  writeLine(ln, src);
+  toast('已改第 ' + (ln + 1) + ' 行');
 }
 
 function cancelEdit(){
   if (!editingEl) return;
-  const el = editingEl; editingEl = null;
+  const el = editingEl, ln = +el.dataset.line;
+  editingEl = null;
   el.contentEditable = 'false';
   el.classList.remove('editing');
-  el.innerHTML = editingRaw ? inline(editingRaw) : '';
-  if (+el.dataset.col === 0 && el.closest('tr, .card')){
-    el.insertAdjacentHTML('afterbegin', delBtn(+el.dataset.line));
+  if (editingCell){
+    el.innerHTML = editingRaw ? inline(editingRaw) : '';
+    if (+el.dataset.col === 0 && el.closest('tr, .card')){
+      el.insertAdjacentHTML('afterbegin', delBtn(ln));
+    }
+  } else {
+    renderDoc();
   }
+}
+
+/* 直接改源码里的一行，然后整篇重画 */
+function writeLine(ln, text){
+  if (ln < 0 || ln >= LINES.length) return;
+  LINES[ln] = text;
+  rebuild();
+  markDirty();
 }
 
 function writeCell(ln, co, val){
@@ -926,7 +970,7 @@ $('#doc').addEventListener('click', e => {
   deleteRow(+b.dataset.line);
 });
 $('#doc').addEventListener('dblclick', e => {
-  const el = e.target.closest('.cell[data-line]');
+  const el = e.target.closest('.cell[data-line], .ed[data-line]');
   if (!el) return;
   e.preventDefault();
   beginEdit(el);
