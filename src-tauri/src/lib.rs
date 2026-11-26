@@ -84,7 +84,9 @@ mod native {
             .setup(|app, api| {
                 // 注册不上也不让整个 app 起不来，只是这几个原生功能不可用
                 match api.register_android_plugin("com.youfeat.scripteditor", "LanNativePlugin") {
-                    Ok(handle) => app.manage(Native(Some(handle))),
+                    Ok(handle) => {
+                        app.manage(Native(Some(handle)));
+                    }
                     Err(e) => {
                         eprintln!("lan-native 插件注册失败：{e}");
                         app.manage(Native(None));

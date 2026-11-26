@@ -225,6 +225,10 @@ footer .msg{color:var(--accent)}
   border:1px solid var(--line); background:var(--bg2); color:var(--fg2); cursor:pointer}
 .lanLog .m .fb{display:flex; gap:6px; margin-top:6px}
 .lanLog .m .fb .act{margin-left:0}
+.lanLog .m .t{white-space:pre-wrap; word-break:break-word}
+.lanInput{flex:1; min-height:40px; max-height:130px; resize:vertical; font:inherit; color:inherit;
+  background:var(--bg2); border:1px solid var(--line); border-radius:6px; padding:6px 8px;
+  white-space:pre-wrap; box-sizing:border-box}
 .lanRow{display:flex; gap:6px}
 .lanRow input{flex:1; min-width:0; padding:6px 8px; border-radius:7px; border:1px solid var(--line);
   background:var(--bg); color:var(--fg); font-size:13px}
@@ -327,7 +331,7 @@ footer .msg{color:var(--accent)}
   <div class="lanPeers" id="lanPeers"><span class="hint">正在搜索同一网络下的设备…</span></div>
   <div class="lanLog" id="lanLog"></div>
   <div class="lanRow">
-    <input id="lanInput" placeholder="发消息给对方…">
+    <textarea id="lanInput" class="lanInput" rows="2" placeholder="发消息给对方…（Shift+回车换行）"></textarea>
     <button id="lanSendText">发送</button>
   </div>
   <div class="lanFoot">
@@ -564,12 +568,12 @@ function lanNeedPeer(){
 
 async function lanSendText(){
   const input = $('#lanInput');
-  const text = input.value.trim();
+  const text = input.value.replace(/\r\n?/g, '\n').trim();
   if (!text) return;
   const to = lanNeedPeer(); if (!to) return;
   try{
     await TAURI.core.invoke('lan_send', { to, kind: 'text', name: '', text });
-    lanAddLog(esc(text), 'me');
+    lanAddLog('<div class="t">' + esc(text) + '</div>', 'me');
     input.value = '';
   }catch(e){ lanSys('发送失败：' + e); }
 }
@@ -737,7 +741,7 @@ function lanLogWithButton(who, text, label, onClick){
 function lanOnMessage(p){
   const who = p.fromName || '对方';
   if (p.kind === 'text'){
-    lanAddLog('<b>' + esc(who) + '</b><br>' + esc(String(p.text || '')));
+    lanAddLog('<b>' + esc(who) + '</b><div class="t">' + esc(String(p.text || '')) + '</div>');
     return;
   }
   if (p.kind === 'doc'){
@@ -792,7 +796,9 @@ async function lanInit(){
 $('#lanSendText').onclick = lanSendText;
 $('#lanSendDoc').onclick = lanSendDoc;
 $('#lanSendFile').onclick = lanSendFile;
-$('#lanInput').addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); lanSendText(); } });
+$('#lanInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && !e.shiftKey){ e.preventDefault(); lanSendText(); }
+});
 $('#lanSync').onclick = () => {
   LAN.sync = !LAN.sync;
   $('#lanSync').classList.toggle('on', LAN.sync);
