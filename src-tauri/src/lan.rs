@@ -4,7 +4,7 @@
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
-    io::{BufRead, BufReader, Read, Write},
+    io::{BufRead, BufReader, BufWriter, Read, Write},
     net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
     path::PathBuf,
     sync::{Arc, Mutex},
@@ -229,7 +229,8 @@ pub fn start(app: AppHandle, lan: &Lan) {
 }
 
 fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<()> {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    // 大文件传得慢时别把连接提前掐掉
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(600)));
     let addr = stream.peer_addr().ok();
 
     let mut reader = BufReader::new(stream.try_clone()?);
@@ -256,8 +257,12 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
     }
 
     if h.kind == "file" {
-        // 二进制文件：直接落盘到临时目录，等用户在聊天窗里决定保存 / 删除
+        // 二进制文件：流式落盘到临时目录，等用户在聊天窗里决定保存 / 删除
         if h.size as u64 > MAX_FILE {
+            let _ = app.emit(
+                "lan-error",
+                serde_json::json!({ "message": format!("「{}」超过 1GB，没有接收", h.name) }),
+            );
             return Ok(());
         }
         let stamp = std::time::SystemTime::now()
@@ -268,9 +273,34 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
         std::fs::create_dir_all(&dir)?;
         let safe = safe_name(&h.name);
         let temp = dir.join(format!("{stamp}-{safe}"));
-        let mut f = std::fs::File::create(&temp)?;
-        std::io::copy(&mut reader.take(h.size as u64), &mut f)?;
+
+        let mut f = BufWriter::with_capacity(1024 * 1024, std::fs::File::create(&temp)?);
+        let mut got: u64 = 0;
+        let mut buf = vec![0u8; 1024 * 1024];
+        while got < h.size as u64 {
+            let want = std::cmp::min((h.size as u64 - got) as usize, buf.len());
+            let n = reader.read(&mut buf[..want])?;
+            if n == 0 {
+                break;
+            }
+            f.write_all(&buf[..n])?;
+            got += n as u64;
+        }
+        f.flush()?;
         drop(f);
+
+        if got < h.size as u64 {
+            // 没收全就别留半截文件，直接告诉用户
+            let _ = std::fs::remove_file(&temp);
+            let _ = app.emit(
+                "lan-error",
+                serde_json::json!({
+                    "message": format!("「{}」传输中断了（收到 {} / {} 字节），让对方重发一次", h.name, got, h.size)
+                }),
+            );
+            return Ok(());
+        }
+
         let _ = app.emit(
             "lan-message",
             serde_json::json!({
@@ -348,7 +378,7 @@ pub fn lan_send(
         .map_err(|_| "对方地址不合法".to_string())?;
     let mut stream =
         TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| format!("连不上对方：{e}"))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
 
     let body = text.as_bytes();
     let header = serde_json::json!({
@@ -378,27 +408,34 @@ fn connect_to(lan: &Lan, to: &str) -> Result<TcpStream, String> {
         .map_err(|_| "对方地址不合法".to_string())?;
     let stream =
         TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| format!("连不上对方：{e}"))?;
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(600)));
     Ok(stream)
 }
 
-/// 发任意文件（按磁盘路径读，二进制安全）
+/// 发任意文件（按磁盘路径 -> 分块流式发，不会把整个文件读进内存）
 #[tauri::command]
-pub fn lan_send_path(lan: tauri::State<'_, Lan>, to: String, path: String) -> Result<(), String> {
-    let data = std::fs::read(&path).map_err(|e| format!("读不了这个文件：{e}"))?;
-    if data.len() as u64 > MAX_FILE {
+pub fn lan_send_path(
+    app: AppHandle,
+    lan: tauri::State<'_, Lan>,
+    to: String,
+    path: String,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(&path).map_err(|e| format!("读不了这个文件：{e}"))?;
+    if meta.len() > MAX_FILE {
         return Err("文件太大了（上限 1GB）".to_string());
     }
     let name = std::path::Path::new(&path)
         .file_name()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| "文件".to_string());
+    let mut file = std::fs::File::open(&path).map_err(|e| format!("读不了这个文件：{e}"))?;
 
     let mut stream = connect_to(&lan, &to)?;
+    let total = meta.len();
     let header = serde_json::json!({
         "type": "file",
         "name": name,
-        "size": data.len(),
+        "size": total,
         "from": lan.id,
         "from_name": lan.name,
     })
@@ -406,9 +443,34 @@ pub fn lan_send_path(lan: tauri::State<'_, Lan>, to: String, path: String) -> Re
     stream
         .write_all(header.as_bytes())
         .and_then(|_| stream.write_all(b"\n"))
-        .and_then(|_| stream.write_all(&data))
-        .and_then(|_| stream.flush())
         .map_err(|e| format!("发送失败：{e}"))?;
+
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut sent: u64 = 0;
+    let mut mark: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读文件出错：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        stream
+            .write_all(&buf[..n])
+            .map_err(|e| format!("发送中断（已发 {sent} / {total} 字节）：{e}"))?;
+        sent += n as u64;
+        if sent - mark >= 8 * 1024 * 1024 || sent == total {
+            mark = sent;
+            let _ = app.emit(
+                "lan-send-progress",
+                serde_json::json!({
+                    "to": to,
+                    "name": name,
+                    "sent": sent,
+                    "total": total,
+                }),
+            );
+        }
+    }
+    stream.flush().map_err(|e| format!("发送失败：{e}"))?;
     Ok(())
 }
 

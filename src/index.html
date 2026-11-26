@@ -579,7 +579,22 @@ async function lanSendDoc(){
   }catch(e){ lanSys('发送失败：' + e); }
 }
 
-/* 发送任意文件（不限于当前打开的那个，二进制安全） */
+/* 发送进度（一条可复用的状态行） */
+var lanProgEl = null;
+function lanProg(text){
+  if (!lanProgEl){
+    lanProgEl = document.createElement('div');
+    lanProgEl.className = 'm hint';
+    $('#lanLog').appendChild(lanProgEl);
+  }
+  lanProgEl.textContent = text;
+  $('#lanLog').scrollTop = $('#lanLog').scrollHeight;
+}
+function lanProgDone(){
+  if (lanProgEl){ lanProgEl.remove(); lanProgEl = null; }
+}
+
+/* 发送任意文件（不限于当前打开的那个，二进制安全，大文件分块流式发） */
 async function lanSendFile(){
   if (!TAURI){ lanSys('浏览器里发不了，装客户端'); return; }
   const to = lanNeedPeer(); if (!to) return;
@@ -590,6 +605,7 @@ async function lanSendFile(){
     let src = String(p);
     if (src.indexOf('content://') === 0){
       // 安卓 SAF 的 URI：先把字节落到应用缓存，再让 Rust 按路径读
+      lanProg('准备「' + name + '」…');
       const bytes = await TAURI.core.invoke('plugin:fs|read_file', { path: src, options: {} });
       const u8 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
       const cacheDir = (await TAURI.path.appCacheDir()).replace(/[\\/]$/, '');
@@ -599,9 +615,28 @@ async function lanSendFile(){
       });
       src = tmp;
     }
+    lanProg('正在发送「' + name + '」…');
     await TAURI.core.invoke('lan_send_path', { to, path: src });
+    lanProgDone();
     lanSys('已发送「' + name + '」');
-  }catch(e){ lanSys('发送失败：' + (e && e.message ? e.message : e)); }
+  }catch(e){
+    lanProgDone();
+    lanSys('发送失败：' + (e && e.message ? e.message : e));
+  }
+}
+
+/* 把收到的临时文件存到用户选的位置（安卓的 content:// 走 fs 插件写） */
+async function lanSaveTemp(p, dest){
+  if (IS_ANDROID){
+    const bytes = await TAURI.core.invoke('plugin:fs|read_file', { path: p.path, options: {} });
+    const u8 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
+    await TAURI.core.invoke('plugin:fs|write_file', u8, {
+      headers: { path: encodeURIComponent(dest), options: '{}' }
+    });
+    try { await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
+  } else {
+    await TAURI.core.invoke('lan_save_temp', { temp: p.path, dest });
+  }
 }
 
 /* 收到的文件：先落临时目录，用户决定保存到哪 / 删除 */
@@ -621,10 +656,14 @@ function lanFileMessage(who, p){
     try{
       const dest = await dlgSave({ defaultPath: name });
       if (!dest) return;
-      await TAURI.core.invoke('lan_save_temp', { temp: p.path, dest });
-      row.querySelector('.fb').innerHTML = '<span class="hint">已保存：' + esc(dest) + '</span>';
-      lanSys('已保存「' + name + '」到 ' + dest);
-    }catch(e){ lanSys('保存失败：' + (e && e.message ? e.message : e)); }
+      row.querySelector('.fb').innerHTML = '<span class="hint">保存中…</span>';
+      await lanSaveTemp(p, dest);
+      row.querySelector('.fb').innerHTML = '<span class="hint">已保存：' + esc(String(dest)) + '</span>';
+      lanSys('已保存「' + name + '」');
+    }catch(e){
+      row.querySelector('.fb').innerHTML = '<span class="hint">保存失败</span>';
+      lanSys('保存失败：' + (e && e.message ? e.message : e));
+    }
   };
   row.querySelector('.fdel').onclick = async () => {
     try { if (p.path) await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
@@ -703,6 +742,17 @@ async function lanInit(){
     LAN.ready = true; LAN.id = info.id; LAN.name = info.name; LAN.port = info.port;
     $('#lanMe').textContent = '本机：' + info.name + ' · 端口 ' + info.port;
     await TAURI.event.listen('lan-message', ev => lanOnMessage(ev.payload || {}));
+    await TAURI.event.listen('lan-error', ev => {
+      const m = (ev.payload && ev.payload.message) || '传输出错';
+      lanProgDone();
+      lanAddLog('<span style="color:var(--warn,#e0a03a)">⚠ ' + esc(m) + '</span>');
+    });
+    await TAURI.event.listen('lan-send-progress', ev => {
+      const q = ev.payload || {};
+      const pct = q.total ? Math.floor(q.sent * 100 / q.total) : 0;
+      lanProg('发送「' + (q.name || '文件') + '」 ' + pct + '%  (' +
+        (q.sent / 1048576).toFixed(1) + ' / ' + (q.total / 1048576).toFixed(1) + ' MB)');
+    });
     LAN.timer = setInterval(lanPoll, 1000);
     lanPoll();
   }catch(e){
