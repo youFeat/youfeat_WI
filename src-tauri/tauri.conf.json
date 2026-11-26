@@ -39,8 +39,8 @@
     "fileAssociations": [
       {
         "ext": ["md", "markdown"],
-        "name": "Markdown 文档",
-        "description": "脚本编辑器 Markdown 文档",
+        "name": "Markdown Document",
+        "description": "Open Markdown files with ScriptEditor",
         "role": "Editor"
       }
     ],
