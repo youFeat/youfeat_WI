@@ -34,6 +34,24 @@ fn take_shared_file() -> Option<String> {
     SHARED_FILE.lock().ok().and_then(|mut g| g.take())
 }
 
+/* ───────── 双击文件打开（命令行参数 / 单实例转发） ───────── */
+
+static LAUNCH_FILE: Mutex<Option<String>> = Mutex::new(None);
+
+/// 从命令行里挑出第一个「存在且不是开关」的参数
+fn pick_file_arg(args: &[String]) -> Option<String> {
+    args.iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && std::path::Path::new(a.as_str()).is_file())
+        .cloned()
+}
+
+/// 前端启动后取一次「启动时带的文件」
+#[tauri::command]
+fn take_launch_file() -> Option<String> {
+    LAUNCH_FILE.lock().ok().and_then(|mut g| g.take())
+}
+
 /// 给安卓 MainActivity 的 native 方法提供实现
 #[cfg(target_os = "android")]
 #[unsafe(no_mangle)]
@@ -52,10 +70,32 @@ pub extern "system" fn Java_com_youfeat_scripteditor_MainActivity_notifySharedPa
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    #[allow(unused_mut)]
+    let mut builder = tauri::Builder::default();
+
+    // 已经开着软件时再双击文件：交给现有窗口处理（必须第一个注册）
+    #[cfg(desktop)]
+    {
+        builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, _cwd| {
+            use tauri::Emitter;
+            if let Some(p) = pick_file_arg(&argv) {
+                let _ = app.emit("launch-file", p);
+            }
+        }));
+    }
+
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
         .setup(|app| {
+            // 双击文件启动时，先把路径存起来等页面来取
+            let args: Vec<String> = std::env::args().collect();
+            if let Some(p) = pick_file_arg(&args) {
+                if let Ok(mut g) = LAUNCH_FILE.lock() {
+                    *g = Some(p);
+                }
+            }
+
             // 局域网互传：UDP 1298 发现 + TCP 1298 收发
             let lan = lan::Lan::new();
             lan::start(app.handle().clone(), &lan);
@@ -66,6 +106,7 @@ pub fn run() {
             read_text_file,
             write_text_file,
             take_shared_file,
+            take_launch_file,
             lan::lan_info,
             lan::lan_peers,
             lan::lan_send

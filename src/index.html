@@ -167,6 +167,12 @@ body.paper #doc .tbl th,body.paper #doc .tbl td{background:#fff; border-color:#d
 body.paper #doc .tbl thead th{background:#f3f3f3}
 
 /* 状态栏 */
+/* 无边框窗口的自绘标题栏按钮 */
+.winctl{display:none; margin-left:auto; gap:2px; align-items:center}
+.winctl button{width:34px; height:26px; padding:0; border:0; border-radius:5px;
+  background:transparent; color:var(--fg2); font-size:15px; line-height:1; cursor:pointer}
+.winctl button:hover{background:rgba(127,127,127,.18); color:var(--fg)}
+#winClose:hover{background:#c0392b; color:#fff}
 footer{
   flex:0 0 auto; display:flex; align-items:center; gap:16px;
   padding:5px 14px; border-top:1px solid var(--line); background:var(--bg2);
@@ -228,8 +234,8 @@ footer .msg{color:var(--accent)}
 </head>
 <body>
 
-<header>
-  <span class="file"><span class="dot">●</span> <span id="fname">未打开文件</span></span>
+<header data-tauri-drag-region>
+  <span class="file" data-tauri-drag-region><span class="dot">●</span> <span id="fname">未打开文件</span></span>
   <span id="saveState" class="hint"></span>
 
   <div class="grp">
@@ -276,6 +282,12 @@ footer .msg{color:var(--accent)}
     <button id="btnTheme">暗色</button>
     <button id="btnCopy" title="复制全文">复制全文</button>
     <button id="btnPrint">打印</button>
+  </div>
+
+  <div id="winCtl" class="winctl">
+    <button id="winMin" title="最小化">—</button>
+    <button id="winMax" title="最大化 / 还原">□</button>
+    <button id="winClose" title="关闭">×</button>
   </div>
 </header>
 
@@ -667,6 +679,43 @@ $('#lanSync').onclick = () => {
   $('#lanSync').textContent = LAN.sync ? '自动同步：开' : '自动同步：关';
   lanSys(LAN.sync ? '自动同步已开：每次保存都会推给选中的设备' : '自动同步已关');
 };
+
+/* ───────── 桌面端：无边框窗口的自绘标题栏 ───────── */
+(function initWinCtl(){
+  const ctl = $('#winCtl');
+  if (!TAURI || IS_ANDROID) return;      // 安卓继续用系统标题栏
+  const w = (TAURI.window && TAURI.window.getCurrentWindow) ? TAURI.window.getCurrentWindow() : null;
+  if (!w) return;
+  ctl.style.display = 'flex';
+  $('#winMin').onclick = () => { w.minimize(); };
+  $('#winMax').onclick = () => { w.toggleMaximize(); };
+  $('#winClose').onclick = () => { w.close(); };
+  document.querySelector('header').addEventListener('dblclick', e => {
+    if (e.target.closest('button, input, textarea')) return;
+    w.toggleMaximize();
+  });
+})();
+
+/* ───────── 双击文件（启动参数 / 已开着软件时再双击） ───────── */
+async function openFromLaunch(p){
+  if (!p) return false;
+  try {
+    await openPath(p, baseName(p));
+    pushRecent(p, baseName(p));
+    toast('已打开 ' + baseName(p));
+    return true;
+  } catch(e){
+    toast('这个文件打不开：' + (e && e.message ? e.message : e));
+    return false;
+  }
+}
+
+async function tryLaunchFile(){
+  if (!TAURI || IS_ANDROID) return false;
+  let p = null;
+  try { p = await TAURI.core.invoke('take_launch_file'); } catch(e){ return false; }
+  return openFromLaunch(p);
+}
 
 /* ───────── 状态 ───────── */
 let LINES = [];            // 源码行
@@ -1277,8 +1326,11 @@ if (SAMPLE && /[?&]demo=1/.test(location.search)){
   loadText(SAMPLE, '示例.md');
 }
 
-/* 启动：恢复上次打开的文件 / 接收分享进来的文件 / 连局域网 */
-restoreLast();
+/* 启动：优先用命令行带的文件，其次恢复上次；桌面端再双击走事件 */
+if (TAURI && !IS_ANDROID){
+  TAURI.event.listen('launch-file', ev => { openFromLaunch(String(ev.payload || '')); });
+}
+tryLaunchFile().then(opened => { if (!opened) restoreLast(); });
 lanInit();
 if (IS_ANDROID){
   checkShared();

@@ -33,6 +33,10 @@ serde_json = "1"
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"
 
+# 桌面端：已经开着软件时再双击文件，交给同一个实例处理
+[target.'cfg(not(target_os = "android"))'.dependencies]
+tauri-plugin-single-instance = "2"
+
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
