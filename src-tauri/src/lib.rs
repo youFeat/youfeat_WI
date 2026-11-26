@@ -77,14 +77,19 @@ mod native {
         Manager,
     };
 
-    pub struct Native(pub PluginHandle<tauri::Wry>);
+    pub struct Native(pub Option<PluginHandle<tauri::Wry>>);
 
     pub fn init() -> TauriPlugin<tauri::Wry> {
         Builder::new("lan-native")
             .setup(|app, api| {
-                let handle =
-                    api.register_android_plugin("com.youfeat.scripteditor", "LanNativePlugin")?;
-                app.manage(Native(handle));
+                // 注册不上也不让整个 app 起不来，只是这几个原生功能不可用
+                match api.register_android_plugin("com.youfeat.scripteditor", "LanNativePlugin") {
+                    Ok(handle) => app.manage(Native(Some(handle))),
+                    Err(e) => {
+                        eprintln!("lan-native 插件注册失败：{e}");
+                        app.manage(Native(None));
+                    }
+                }
                 Ok(())
             })
             .build()
@@ -105,8 +110,8 @@ fn lan_pick_file(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
             size: u64,
         }
         let h = app.state::<native::Native>();
-        let r = h
-            .0
+        let handle = h.0.as_ref().ok_or_else(|| "原生插件没起来，用不了这个功能".to_string())?;
+        let r = handle
             .run_mobile_plugin::<Res>("pickFile", serde_json::json!({}))
             .map_err(|e| format!("打开文件选择器失败：{e}"))?;
         Ok(serde_json::json!({ "uri": r.uri, "name": r.name, "size": r.size }))
@@ -128,8 +133,8 @@ fn lan_pick_save(app: tauri::AppHandle, name: String) -> Result<String, String> 
             uri: String,
         }
         let h = app.state::<native::Native>();
-        let r = h
-            .0
+        let handle = h.0.as_ref().ok_or_else(|| "原生插件没起来，用不了这个功能".to_string())?;
+        let r = handle
             .run_mobile_plugin::<Res>("saveFile", serde_json::json!({ "name": name }))
             .map_err(|e| format!("打开保存对话框失败：{e}"))?;
         Ok(r.uri)
@@ -151,8 +156,8 @@ fn lan_file_name(app: tauri::AppHandle, uri: String) -> Result<String, String> {
             name: String,
         }
         let h = app.state::<native::Native>();
-        let r = h
-            .0
+        let handle = h.0.as_ref().ok_or_else(|| "原生插件没起来，用不了这个功能".to_string())?;
+        let r = handle
             .run_mobile_plugin::<Res>("displayName", serde_json::json!({ "uri": uri }))
             .map_err(|e| format!("查文件名失败：{e}"))?;
         return Ok(r.name);
@@ -174,8 +179,8 @@ fn lan_remove_file(app: tauri::AppHandle, uri: String) -> Result<bool, String> {
             ok: bool,
         }
         let h = app.state::<native::Native>();
-        let r = h
-            .0
+        let handle = h.0.as_ref().ok_or_else(|| "原生插件没起来，用不了这个功能".to_string())?;
+        let r = handle
             .run_mobile_plugin::<Res>("removeFile", serde_json::json!({ "uri": uri }))
             .map_err(|e| format!("删除失败：{e}"))?;
         return Ok(r.ok);
