@@ -257,7 +257,7 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
 
     if h.kind == "file" {
         // 二进制文件：直接落盘到临时目录，等用户在聊天窗里决定保存 / 删除
-        if h.size > MAX_FILE {
+        if h.size as u64 > MAX_FILE {
             return Ok(());
         }
         let stamp = std::time::SystemTime::now()
