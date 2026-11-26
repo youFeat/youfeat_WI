@@ -82,6 +82,7 @@ jobs:
             exit 1
           fi
           cp android/MainActivity.kt "$PKG_DIR/MainActivity.kt"
+          cp android/LanNativePlugin.kt "$PKG_DIR/LanNativePlugin.kt"
           python3 - <<'PY'
           import pathlib
           m = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")

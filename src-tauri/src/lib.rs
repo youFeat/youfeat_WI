@@ -68,10 +68,134 @@ pub extern "system" fn Java_com_youfeat_scripteditor_MainActivity_notifySharedPa
     }
 }
 
+/* ───────── 安卓原生小插件（查文件名 / 删 SAF 文件） ───────── */
+
+#[cfg(target_os = "android")]
+mod native {
+    use tauri::{
+        plugin::{Builder, PluginHandle, TauriPlugin},
+        Manager,
+    };
+
+    pub struct Native(pub PluginHandle<tauri::Wry>);
+
+    pub fn init() -> TauriPlugin<tauri::Wry> {
+        Builder::new("lan-native")
+            .setup(|app, api| {
+                let handle =
+                    api.register_android_plugin("com.youfeat.scripteditor", "LanNativePlugin")?;
+                app.manage(Native(handle));
+                Ok(())
+            })
+            .build()
+    }
+}
+
+/// 安卓：自己开系统文件选择器，选任意文件（连 .log 这种也能看到），顺便拿到真实名字和大小
+#[tauri::command]
+fn lan_pick_file(app: tauri::AppHandle) -> Result<serde_json::Value, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Res {
+            uri: String,
+            #[serde(default)]
+            name: String,
+            #[serde(default)]
+            size: u64,
+        }
+        let h = app.state::<native::Native>();
+        let r = h
+            .0
+            .run_mobile_plugin::<Res>("pickFile", serde_json::json!({}))
+            .map_err(|e| format!("打开文件选择器失败：{e}"))?;
+        Ok(serde_json::json!({ "uri": r.uri, "name": r.name, "size": r.size }))
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = app;
+        Err("只在安卓上用".to_string())
+    }
+}
+
+/// 安卓：自己开「另存为」对话框，位置随便挑
+#[tauri::command]
+fn lan_pick_save(app: tauri::AppHandle, name: String) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Res {
+            uri: String,
+        }
+        let h = app.state::<native::Native>();
+        let r = h
+            .0
+            .run_mobile_plugin::<Res>("saveFile", serde_json::json!({ "name": name }))
+            .map_err(|e| format!("打开保存对话框失败：{e}"))?;
+        Ok(r.uri)
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, name);
+        Err("只在安卓上用".to_string())
+    }
+}
+
+/// 安卓：从 content:// 查出真实文件名（拿不到就返回空串）
+#[tauri::command]
+fn lan_file_name(app: tauri::AppHandle, uri: String) -> Result<String, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Res {
+            name: String,
+        }
+        let h = app.state::<native::Native>();
+        let r = h
+            .0
+            .run_mobile_plugin::<Res>("displayName", serde_json::json!({ "uri": uri }))
+            .map_err(|e| format!("查文件名失败：{e}"))?;
+        return Ok(r.name);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        Err("只在安卓上用".to_string())
+    }
+}
+
+/// 安卓：删除已经保存到 SAF 目标里的文件
+#[tauri::command]
+fn lan_remove_file(app: tauri::AppHandle, uri: String) -> Result<bool, String> {
+    #[cfg(target_os = "android")]
+    {
+        #[derive(serde::Deserialize)]
+        struct Res {
+            ok: bool,
+        }
+        let h = app.state::<native::Native>();
+        let r = h
+            .0
+            .run_mobile_plugin::<Res>("removeFile", serde_json::json!({ "uri": uri }))
+            .map_err(|e| format!("删除失败：{e}"))?;
+        return Ok(r.ok);
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (app, uri);
+        Err("只在安卓上用".to_string())
+    }
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[allow(unused_mut)]
     let mut builder = tauri::Builder::default();
+
+    #[cfg(target_os = "android")]
+    {
+        builder = builder.plugin(native::init());
+    }
 
     // 已经开着软件时再双击文件：交给现有窗口处理（必须第一个注册）
     #[cfg(desktop)]
@@ -107,6 +231,10 @@ pub fn run() {
             write_text_file,
             take_shared_file,
             take_launch_file,
+            lan_file_name,
+            lan_pick_file,
+            lan_pick_save,
+            lan_remove_file,
             lan::lan_info,
             lan::lan_peers,
             lan::lan_send,

@@ -607,17 +607,23 @@ async function lanSendFile(){
   if (!TAURI){ lanSys('浏览器里发不了，装客户端'); return; }
   const to = lanNeedPeer(); if (!to) return;
   try{
+    if (IS_ANDROID){
+      // 安卓自己开系统选择器：能看到 .log 之类的任意文件，还能直接拿到真实名字和大小
+      const f = await TAURI.core.invoke('lan_pick_file');
+      if (!f || !f.uri) return;
+      const name = f.name || sendName(f.uri);
+      lanProg('正在发送「' + name + '」…');
+      await TAURI.core.invoke('lan_send_uri', { to, uri: f.uri, name, size: Number(f.size) || 0 });
+      lanProgDone();
+      lanSys('已发送「' + name + '」');
+      return;
+    }
     const p = await dlgOpen({ multiple: false });   // 不过滤扩展名：任何文件
     if (!p) return;
-    const name = sendName(p);
+    const name = baseName(p);
     const src = String(p);
     lanProg('正在发送「' + name + '」…');
-    if (IS_ANDROID && src.indexOf('content://') === 0){
-      // 安卓：把 URI 直接交给 Rust，用文件描述符流式读，不经过 JS 内存（大文件才发得出去）
-      await TAURI.core.invoke('lan_send_uri', { to, uri: src, name, size: 0 });
-    } else {
-      await TAURI.core.invoke('lan_send_path', { to, path: src });
-    }
+    await TAURI.core.invoke('lan_send_path', { to, path: src });
     lanProgDone();
     lanSys('已发送「' + name + '」');
   }catch(e){
@@ -638,7 +644,7 @@ async function lanSaveTemp(p, dest){
   }
 }
 
-/* 收到的文件：先落临时目录，用户决定保存到哪 / 删除 */
+/* 收到的文件：先落临时目录，用户决定保存到哪 / 删除（存完还能删掉存下来的那份） */
 function lanFileMessage(who, p){
   const name = p.name || '文件';
   const size = Number(p.size || 0);
@@ -649,25 +655,49 @@ function lanFileMessage(who, p){
   const row = document.createElement('div');
   row.className = 'm';
   row.innerHTML = '<b>' + esc(who) + '</b> 发来文件「' + esc(name) + '」<span class="hint"> ' + sizeText + '</span>' +
-    '<div class="fb"><button class="act fsave">保存</button><button class="act fdel">删除</button></div>';
+    '<div class="fb"><button class="act fsave">保存</button><button class="act fdel">删除</button></div>' +
+    '<div class="hint fs"></div>';
 
-  row.querySelector('.fsave').onclick = async () => {
+  let savedTo = null;          // 已经存到哪（content:// 或真实路径）
+  const saveBtn = row.querySelector('.fsave');
+  const delBtn = row.querySelector('.fdel');
+  const st = row.querySelector('.fs');
+
+  async function removeThing(){
+    if (savedTo){
+      if (IS_ANDROID && String(savedTo).indexOf('content://') === 0){
+        try { await TAURI.core.invoke('lan_remove_file', { uri: String(savedTo) }); } catch(e){}
+      } else {
+        try { await TAURI.core.invoke('lan_drop_temp', { path: String(savedTo) }); } catch(e){}
+      }
+    } else if (p.path){
+      try { await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
+    }
+  }
+
+  saveBtn.onclick = async () => {
     try{
-      const dest = await dlgSave({ defaultPath: name });
+      const dest = IS_ANDROID
+        ? await TAURI.core.invoke('lan_pick_save', { name })   // 安卓自己开另存框，位置随便挑
+        : await dlgSave({ defaultPath: name });
       if (!dest) return;
-      row.querySelector('.fb').innerHTML = '<span class="hint">保存中…</span>';
+      st.textContent = '保存中…';
       await lanSaveTemp(p, dest);
-      row.querySelector('.fb').innerHTML = '<span class="hint">已保存：' + esc(String(dest)) + '</span>';
+      savedTo = String(dest);
+      saveBtn.remove();
+      st.textContent = '已保存：' + savedTo;
+      delBtn.textContent = '删除这份';
       lanSys('已保存「' + name + '」');
     }catch(e){
-      row.querySelector('.fb').innerHTML = '<span class="hint">保存失败</span>';
+      st.textContent = '保存失败：' + (e && e.message ? e.message : e);
       lanSys('保存失败：' + (e && e.message ? e.message : e));
     }
   };
-  row.querySelector('.fdel').onclick = async () => {
-    try { if (p.path) await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
+
+  delBtn.onclick = async () => {
+    await removeThing();
     row.remove();
-    lanSys('已删除「' + name + '」');
+    lanSys(savedTo ? '已删除保存的文件「' + name + '」' : '已删除「' + name + '」这条消息');
   };
 
   $('#lanLog').appendChild(row);
