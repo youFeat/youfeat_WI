@@ -14,6 +14,11 @@ edition = "2024"
 name = "script_editor_tauri_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[[bin]]
+# 让产物直接叫 ScriptEditor.exe（跟 productName 一致，打包脚本也按这个名字找）
+name = "ScriptEditor"
+path = "src/main.rs"
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 

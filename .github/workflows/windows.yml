@@ -3,7 +3,11 @@ name: Windows EXE
 on:
   workflow_dispatch:
   push:
+    branches: [main]
     tags: ['v*']
+    paths-ignore:
+      - '**/*.md'
+      - '.gitignore'
 
 jobs:
   build:
@@ -41,7 +45,13 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item src-tauri/target/release/ScriptEditor.exe dist/
+          $exe = Get-ChildItem src-tauri/target/release -Filter *.exe -File |
+            Where-Object { $_.Name -notlike '*build*' } |
+            Sort-Object Length -Descending |
+            Select-Object -First 1
+          if (-not $exe) { throw "release 目录里没找到 exe" }
+          Write-Host "exe: $($exe.FullName)"
+          Copy-Item $exe.FullName (Join-Path dist "ScriptEditor.exe")
           if (Test-Path src-tauri/target/release/bundle) {
             Copy-Item src-tauri/target/release/bundle/* dist/ -Recurse -Force
           }
