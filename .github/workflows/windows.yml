@@ -1,0 +1,55 @@
+name: Windows EXE
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ['v*']
+
+jobs:
+  build:
+    name: Build EXE
+    runs-on: windows-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: src-tauri -> target
+
+      - name: Install frontend dependencies
+        run: npm ci
+
+      - name: Build app and installers
+        # 产出：src-tauri/target/release/ScriptEditor.exe
+        #       bundle/nsis/*-setup.exe（安装包）
+        #       bundle/msi/*.msi（MSI）
+        run: npx tauri build
+
+      - name: Collect artifacts
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          New-Item -ItemType Directory -Force dist | Out-Null
+          Copy-Item src-tauri/target/release/ScriptEditor.exe dist/
+          if (Test-Path src-tauri/target/release/bundle) {
+            Copy-Item src-tauri/target/release/bundle/* dist/ -Recurse -Force
+          }
+          Get-ChildItem dist -Recurse -File | Select-Object FullName, Length
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ScriptEditor-windows
+          path: dist/**
+          if-no-files-found: error
