@@ -575,9 +575,10 @@ pub fn lan_save_uri(app: AppHandle, temp: String, dest: String) -> Result<(), St
         let mut opts = OpenOptions::new();
         opts.read(false);
         opts.write(true);
+        let dest_fp = fs_path(&dest).map_err(|e| format!("地址不合法：{e}"))?;
         let mut dst = app
             .fs()
-            .open(fs_path(&dest)?, opts)
+            .open(dest_fp, opts)
             .map_err(|e| format!("打不开保存位置：{e}"))?;
         std::io::copy(&mut src, &mut dst).map_err(|e| format!("写入失败：{e}"))?;
         dst.flush().map_err(|e| format!("写入失败：{e}"))?;
