@@ -474,6 +474,119 @@ pub fn lan_send_path(
     Ok(())
 }
 
+/// 安卓：按 SAF 的 content:// 直接流式发（用 fs 插件把 URI 解成真实文件描述符，不进 JS 内存）
+#[tauri::command]
+pub fn lan_send_uri(
+    app: AppHandle,
+    lan: tauri::State<'_, Lan>,
+    to: String,
+    uri: String,
+    name: String,
+    size: u64,
+) -> Result<(), String> {
+    let mut file = open_read(&app, &uri).map_err(|e| format!("打不开这个文件：{e}"))?;
+    let total = if size > 0 {
+        size
+    } else {
+        file.metadata().map(|m| m.len()).unwrap_or(0)
+    };
+    if total == 0 {
+        return Err("读不到文件大小（可能是虚拟文件/云文件），先下载到本地再发".to_string());
+    }
+    if total > MAX_FILE {
+        return Err("文件太大了（上限 1GB）".to_string());
+    }
+
+    let mut stream = connect_to(&lan, &to)?;
+    let header = serde_json::json!({
+        "type": "file",
+        "name": name,
+        "size": total,
+        "from": lan.id,
+        "from_name": lan.name,
+    })
+    .to_string();
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .map_err(|e| format!("发送失败：{e}"))?;
+
+    let mut buf = vec![0u8; 512 * 1024];
+    let mut sent: u64 = 0;
+    let mut mark: u64 = 0;
+    loop {
+        let n = file.read(&mut buf).map_err(|e| format!("读文件出错：{e}"))?;
+        if n == 0 {
+            break;
+        }
+        stream
+            .write_all(&buf[..n])
+            .map_err(|e| format!("发送中断（已发 {sent} / {total} 字节）：{e}"))?;
+        sent += n as u64;
+        if sent - mark >= 8 * 1024 * 1024 || sent == total {
+            mark = sent;
+            let _ = app.emit(
+                "lan-send-progress",
+                serde_json::json!({ "to": to, "name": name, "sent": sent, "total": total }),
+            );
+        }
+    }
+    stream.flush().map_err(|e| format!("发送失败：{e}"))?;
+    if sent < total {
+        return Err(format!("只发出 {sent} / {total} 字节，文件可能已被改动，重发一次"));
+    }
+    Ok(())
+}
+
+/// 按路径或 content:// URI 打开文件读（安卓的 URI 交给 fs 插件解成 fd）
+fn open_read(app: &AppHandle, path: &str) -> std::io::Result<std::fs::File> {
+    if path.starts_with("content://") || path.starts_with("file://") {
+        #[cfg(target_os = "android")]
+        {
+            use tauri_plugin_fs::{FsExt, OpenOptions};
+            let mut opts = OpenOptions::new();
+            opts.read(true);
+            return app.fs().open(path, opts);
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            let _ = app;
+            return Err(std::io::Error::other(
+                "桌面端不能直接读 content://，请用路径发送",
+            ));
+        }
+    }
+    let _ = app;
+    std::fs::File::open(path)
+}
+
+/// 安卓：把收到的临时文件写进 SAF 选的 content:// 目标（流式拷贝，不进 JS 内存）
+#[tauri::command]
+pub fn lan_save_uri(app: AppHandle, temp: String, dest: String) -> Result<(), String> {
+    #[cfg(target_os = "android")]
+    {
+        use tauri_plugin_fs::{FsExt, OpenOptions};
+        let mut src = std::fs::File::open(&temp).map_err(|e| format!("临时文件读不了：{e}"))?;
+        let mut opts = OpenOptions::new();
+        opts.read(false);
+        opts.write(true);
+        let mut dst = app
+            .fs()
+            .open(&dest, opts)
+            .map_err(|e| format!("打不开保存位置：{e}"))?;
+        std::io::copy(&mut src, &mut dst).map_err(|e| format!("写入失败：{e}"))?;
+        dst.flush().map_err(|e| format!("写入失败：{e}"))?;
+        drop(dst);
+        let _ = std::fs::remove_file(&temp);
+        return Ok(());
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = (&app, &temp, &dest);
+        Err("这个命令只在安卓上用".to_string())
+    }
+}
+
 /// 把收到的临时文件存到用户选的位置（保存完删掉临时文件）
 #[tauri::command]
 pub fn lan_save_temp(temp: String, dest: String) -> Result<(), String> {

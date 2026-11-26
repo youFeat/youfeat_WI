@@ -111,7 +111,9 @@ pub fn run() {
             lan::lan_peers,
             lan::lan_send,
             lan::lan_send_path,
+            lan::lan_send_uri,
             lan::lan_save_temp,
+            lan::lan_save_uri,
             lan::lan_drop_temp
         ])
         .build(tauri::generate_context!())

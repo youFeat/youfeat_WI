@@ -354,6 +354,14 @@ const baseName = p => {
   s = s.replace(/^.*[\\/]/, '');
   return s || '未命名.md';
 };
+// 安卓 content:// 的末段常是 msf:123 这种内部 id，挑个能看的名字发出去
+const sendName = p => {
+  const s = String(p);
+  if (s.indexOf('content://') !== 0) return baseName(p);
+  const tail = decodeURIComponent((s.split('/').pop() || ''));
+  if (tail && /\.[A-Za-z0-9]{1,8}$/.test(tail)) return tail;
+  return '文件';
+};
 const dlgOpen = o => TAURI.core.invoke('plugin:dialog|open', { options: o });
 const dlgSave = o => TAURI.core.invoke('plugin:dialog|save', { options: o });
 // 安卓的 SAF 给的是 content:// URI，std::fs 打不开，交给 fs 插件
@@ -601,22 +609,15 @@ async function lanSendFile(){
   try{
     const p = await dlgOpen({ multiple: false });   // 不过滤扩展名：任何文件
     if (!p) return;
-    const name = baseName(p);
-    let src = String(p);
-    if (src.indexOf('content://') === 0){
-      // 安卓 SAF 的 URI：先把字节落到应用缓存，再让 Rust 按路径读
-      lanProg('准备「' + name + '」…');
-      const bytes = await TAURI.core.invoke('plugin:fs|read_file', { path: src, options: {} });
-      const u8 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
-      const cacheDir = (await TAURI.path.appCacheDir()).replace(/[\\/]$/, '');
-      const tmp = cacheDir + '/lan-send-' + Date.now() + '-' + name;
-      await TAURI.core.invoke('plugin:fs|write_file', u8, {
-        headers: { path: encodeURIComponent(tmp), options: '{}' }
-      });
-      src = tmp;
-    }
+    const name = sendName(p);
+    const src = String(p);
     lanProg('正在发送「' + name + '」…');
-    await TAURI.core.invoke('lan_send_path', { to, path: src });
+    if (IS_ANDROID && src.indexOf('content://') === 0){
+      // 安卓：把 URI 直接交给 Rust，用文件描述符流式读，不经过 JS 内存（大文件才发得出去）
+      await TAURI.core.invoke('lan_send_uri', { to, uri: src, name, size: 0 });
+    } else {
+      await TAURI.core.invoke('lan_send_path', { to, path: src });
+    }
     lanProgDone();
     lanSys('已发送「' + name + '」');
   }catch(e){
@@ -625,15 +626,13 @@ async function lanSendFile(){
   }
 }
 
-/* 把收到的临时文件存到用户选的位置（安卓的 content:// 走 fs 插件写） */
+/* 把收到的临时文件存到用户选的位置（安卓的 content:// 交给 Rust 用 fd 流式写） */
 async function lanSaveTemp(p, dest){
-  if (IS_ANDROID){
-    const bytes = await TAURI.core.invoke('plugin:fs|read_file', { path: p.path, options: {} });
-    const u8 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
-    await TAURI.core.invoke('plugin:fs|write_file', u8, {
-      headers: { path: encodeURIComponent(dest), options: '{}' }
-    });
-    try { await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
+  if (IS_ANDROID && String(dest).indexOf('content://') === 0){
+    await TAURI.core.invoke('lan_save_uri', { temp: p.path, dest });
+  } else if (IS_ANDROID){
+    // 少数文件选择器直接给真实路径
+    await TAURI.core.invoke('lan_save_temp', { temp: p.path, dest });
   } else {
     await TAURI.core.invoke('lan_save_temp', { temp: p.path, dest });
   }
