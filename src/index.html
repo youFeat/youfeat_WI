@@ -1297,15 +1297,22 @@ document.addEventListener('keydown', e => {
   }
 });
 
-/* 拖放 */
-window.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
-window.addEventListener('drop', async e => {
-  e.preventDefault();
-  const f = e.dataTransfer.files && e.dataTransfer.files[0];
-  if (!f) return;
-  FILE_HANDLE = null;
-  loadText(await f.text(), f.name);
-});
+/* 拖放：客户端里拿系统拖放的真实路径（这样 Ctrl+S 才能覆盖原文件） */
+if (TAURI && !IS_ANDROID){
+  TAURI.event.listen('tauri://drag-drop', ev => {
+    const paths = (ev.payload && ev.payload.paths) || [];
+    if (paths.length) openFromLaunch(paths[0]);
+  });
+} else {
+  window.addEventListener('dragover', e => { e.preventDefault(); e.dataTransfer.dropEffect = 'copy'; });
+  window.addEventListener('drop', async e => {
+    e.preventDefault();
+    const f = e.dataTransfer.files && e.dataTransfer.files[0];
+    if (!f) return;
+    FILE_HANDLE = null;
+    loadText(await f.text(), f.name);
+  });
+}
 
 /* 隐藏文件选择器（回退路径） */
 const fi = document.createElement('input');
