@@ -223,6 +223,8 @@ footer .msg{color:var(--accent)}
 .lanLog .m.sys{color:var(--fg2); font-size:12px; background:transparent; padding:0}
 .lanLog .m .act{margin-left:6px; padding:1px 6px; font-size:12px; border-radius:5px;
   border:1px solid var(--line); background:var(--bg2); color:var(--fg2); cursor:pointer}
+.lanLog .m .fb{display:flex; gap:6px; margin-top:6px}
+.lanLog .m .fb .act{margin-left:0}
 .lanRow{display:flex; gap:6px}
 .lanRow input{flex:1; min-width:0; padding:6px 8px; border-radius:7px; border:1px solid var(--line);
   background:var(--bg); color:var(--fg); font-size:13px}
@@ -577,23 +579,61 @@ async function lanSendDoc(){
   }catch(e){ lanSys('发送失败：' + e); }
 }
 
-/* 发送任意文本文件（不限于当前打开的那个） */
+/* 发送任意文件（不限于当前打开的那个，二进制安全） */
 async function lanSendFile(){
   if (!TAURI){ lanSys('浏览器里发不了，装客户端'); return; }
   const to = lanNeedPeer(); if (!to) return;
   try{
-    const p = await dlgOpen({
-      multiple: false,
-      filters: [{ name: '文本文件', extensions: ['md','markdown','txt','json','csv','log','html','xml','yml','yaml'] }]
-    });
+    const p = await dlgOpen({ multiple: false });   // 不过滤扩展名：任何文件
     if (!p) return;
     const name = baseName(p);
-    const text = String(p).indexOf('content://') === 0
-      ? await fsRead(p)
-      : await TAURI.core.invoke('read_text_file', { path: p });
-    await TAURI.core.invoke('lan_send', { to, kind: 'file', name, text });
-    lanSys('已发送「' + name + '」（' + text.length + ' 字）');
+    let src = String(p);
+    if (src.indexOf('content://') === 0){
+      // 安卓 SAF 的 URI：先把字节落到应用缓存，再让 Rust 按路径读
+      const bytes = await TAURI.core.invoke('plugin:fs|read_file', { path: src, options: {} });
+      const u8 = bytes instanceof ArrayBuffer ? new Uint8Array(bytes) : Uint8Array.from(bytes);
+      const cacheDir = (await TAURI.path.appCacheDir()).replace(/[\\/]$/, '');
+      const tmp = cacheDir + '/lan-send-' + Date.now() + '-' + name;
+      await TAURI.core.invoke('plugin:fs|write_file', u8, {
+        headers: { path: encodeURIComponent(tmp), options: '{}' }
+      });
+      src = tmp;
+    }
+    await TAURI.core.invoke('lan_send_path', { to, path: src });
+    lanSys('已发送「' + name + '」');
   }catch(e){ lanSys('发送失败：' + (e && e.message ? e.message : e)); }
+}
+
+/* 收到的文件：先落临时目录，用户决定保存到哪 / 删除 */
+function lanFileMessage(who, p){
+  const name = p.name || '文件';
+  const size = Number(p.size || 0);
+  const sizeText = size >= 1048576
+    ? (size / 1048576).toFixed(1) + ' MB'
+    : Math.max(1, Math.round(size / 1024)) + ' KB';
+
+  const row = document.createElement('div');
+  row.className = 'm';
+  row.innerHTML = '<b>' + esc(who) + '</b> 发来文件「' + esc(name) + '」<span class="hint"> ' + sizeText + '</span>' +
+    '<div class="fb"><button class="act fsave">保存</button><button class="act fdel">删除</button></div>';
+
+  row.querySelector('.fsave').onclick = async () => {
+    try{
+      const dest = await dlgSave({ defaultPath: name });
+      if (!dest) return;
+      await TAURI.core.invoke('lan_save_temp', { temp: p.path, dest });
+      row.querySelector('.fb').innerHTML = '<span class="hint">已保存：' + esc(dest) + '</span>';
+      lanSys('已保存「' + name + '」到 ' + dest);
+    }catch(e){ lanSys('保存失败：' + (e && e.message ? e.message : e)); }
+  };
+  row.querySelector('.fdel').onclick = async () => {
+    try { if (p.path) await TAURI.core.invoke('lan_drop_temp', { path: p.path }); } catch(e){}
+    row.remove();
+    lanSys('已删除「' + name + '」');
+  };
+
+  $('#lanLog').appendChild(row);
+  $('#lanLog').scrollTop = $('#lanLog').scrollHeight;
 }
 
 /* 自动同步：每次自动保存后把全文推给选中的设备 */
@@ -646,11 +686,7 @@ function lanOnMessage(p){
     return;
   }
   if (p.kind === 'file'){
-    lanLogWithButton(who, '发来文件「' + esc(p.name || '文件') + '」' +
-      (p.path ? '<div class="hint">已存到 ' + esc(p.path) + '</div>' : ''), '打开', () => {
-      FILE_PATH = p.path || null;
-      loadText(String(p.text || ''), p.name || '收到.txt');
-    });
+    lanFileMessage(who, p);
   }
 }
 

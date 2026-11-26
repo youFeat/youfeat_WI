@@ -17,7 +17,8 @@ pub const PORT: u16 = 1298;
 const APP_TAG: &str = "scripteditor";
 const BEACON_EVERY: Duration = Duration::from_secs(2);
 const PEER_TTL: Duration = Duration::from_secs(6);
-const MAX_BODY: usize = 64 * 1024 * 1024;
+const MAX_TEXT: usize = 16 * 1024 * 1024;
+const MAX_FILE: u64 = 1024 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Peer {
@@ -238,13 +239,8 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
         Ok(h) => h,
         Err(_) => return Ok(()),
     };
-    if h.size > MAX_BODY {
-        return Ok(());
-    }
-    let mut body = vec![0u8; h.size];
-    reader.read_exact(&mut body)?;
 
-    // 让发件方也出现在对端列表里
+    // 发件方也出现在对端列表里
     if !h.from.is_empty() {
         if let Some(a) = addr {
             lan.upsert(Peer {
@@ -259,12 +255,43 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
         }
     }
 
+    if h.kind == "file" {
+        // 二进制文件：直接落盘到临时目录，等用户在聊天窗里决定保存 / 删除
+        if h.size > MAX_FILE {
+            return Ok(());
+        }
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis();
+        let dir = recv_dir(&app);
+        std::fs::create_dir_all(&dir)?;
+        let safe = safe_name(&h.name);
+        let temp = dir.join(format!("{stamp}-{safe}"));
+        let mut f = std::fs::File::create(&temp)?;
+        std::io::copy(&mut reader.take(h.size as u64), &mut f)?;
+        drop(f);
+        let _ = app.emit(
+            "lan-message",
+            serde_json::json!({
+                "from": h.from,
+                "fromName": h.from_name,
+                "kind": "file",
+                "name": h.name,
+                "size": h.size,
+                "text": "",
+                "path": temp.to_string_lossy(),
+            }),
+        );
+        return Ok(());
+    }
+
+    if h.size > MAX_TEXT {
+        return Ok(());
+    }
+    let mut body = vec![0u8; h.size];
+    reader.read_exact(&mut body)?;
     let text = String::from_utf8_lossy(&body).into_owned();
-    let path = if h.kind == "file" {
-        save_incoming(&app, &h.name, &body)
-    } else {
-        None
-    };
 
     let _ = app.emit(
         "lan-message",
@@ -273,32 +300,26 @@ fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<
             "fromName": h.from_name,
             "kind": h.kind,
             "name": h.name,
+            "size": h.size,
             "text": text,
-            "path": path,
         }),
     );
     Ok(())
 }
 
-fn save_incoming(app: &AppHandle, name: &str, bytes: &[u8]) -> Option<String> {
-    let safe = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>'], "_");
-    let dir: PathBuf = if cfg!(target_os = "android") {
-        app.path().app_data_dir().ok()?.join("recv")
-    } else {
-        let home = std::env::var("USERPROFILE")
-            .or_else(|_| std::env::var("HOME"))
-            .ok()?;
-        PathBuf::from(home).join("Downloads").join("ScriptEditor-接收")
-    };
-    std::fs::create_dir_all(&dir).ok()?;
-    let file = dir.join(if safe.is_empty() {
-        "收到.txt".to_string()
-    } else {
-        safe
-    });
-    std::fs::write(&file, bytes).ok()?;
-    Some(file.to_string_lossy().to_string())
+fn safe_name(name: &str) -> String {
+    let safe = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>', '|'], "_");
+    if safe.is_empty() { "收到文件".to_string() } else { safe }
 }
+
+/// 收到的文件先放这里（应用缓存目录），用户点「保存」才挪到他选的位置
+fn recv_dir(app: &AppHandle) -> PathBuf {
+    app.path()
+        .app_cache_dir()
+        .unwrap_or_else(|_| PathBuf::from("."))
+        .join("lan-recv")
+}
+
 
 /* ───────── 给前端的命令 ───────── */
 
@@ -345,5 +366,63 @@ pub fn lan_send(
         .and_then(|_| stream.write_all(body))
         .and_then(|_| stream.flush())
         .map_err(|e| format!("发送失败：{e}"))?;
+    Ok(())
+}
+
+fn connect_to(lan: &Lan, to: &str) -> Result<TcpStream, String> {
+    let peer = lan
+        .find(to)
+        .ok_or_else(|| "对方已离线，等它重新出现再试".to_string())?;
+    let addr: SocketAddr = format!("{}:{}", peer.ip, PORT)
+        .parse()
+        .map_err(|_| "对方地址不合法".to_string())?;
+    let stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| format!("连不上对方：{e}"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(120)));
+    Ok(stream)
+}
+
+/// 发任意文件（按磁盘路径读，二进制安全）
+#[tauri::command]
+pub fn lan_send_path(lan: tauri::State<'_, Lan>, to: String, path: String) -> Result<(), String> {
+    let data = std::fs::read(&path).map_err(|e| format!("读不了这个文件：{e}"))?;
+    if data.len() as u64 > MAX_FILE {
+        return Err("文件太大了（上限 1GB）".to_string());
+    }
+    let name = std::path::Path::new(&path)
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| "文件".to_string());
+
+    let mut stream = connect_to(&lan, &to)?;
+    let header = serde_json::json!({
+        "type": "file",
+        "name": name,
+        "size": data.len(),
+        "from": lan.id,
+        "from_name": lan.name,
+    })
+    .to_string();
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.write_all(&data))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("发送失败：{e}"))?;
+    Ok(())
+}
+
+/// 把收到的临时文件存到用户选的位置（保存完删掉临时文件）
+#[tauri::command]
+pub fn lan_save_temp(temp: String, dest: String) -> Result<(), String> {
+    std::fs::copy(&temp, &dest).map_err(|e| format!("保存失败：{e}"))?;
+    let _ = std::fs::remove_file(&temp);
+    Ok(())
+}
+
+/// 删掉收到的临时文件
+#[tauri::command]
+pub fn lan_drop_temp(path: String) -> Result<(), String> {
+    let _ = std::fs::remove_file(&path);
     Ok(())
 }

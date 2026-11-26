@@ -109,7 +109,10 @@ pub fn run() {
             take_launch_file,
             lan::lan_info,
             lan::lan_peers,
-            lan::lan_send
+            lan::lan_send,
+            lan::lan_send_path,
+            lan::lan_save_temp,
+            lan::lan_drop_temp
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
