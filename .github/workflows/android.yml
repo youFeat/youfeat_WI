@@ -67,8 +67,8 @@ jobs:
           sed -i 's#<string name="app_name">.*</string>#<string name="app_name">脚本编辑器</string>#' src-tauri/gen/android/app/src/main/res/values/strings.xml
           sed -i 's#<string name="main_activity_title">.*</string>#<string name="main_activity_title">脚本编辑器</string>#' src-tauri/gen/android/app/src/main/res/values/strings.xml
 
-      - name: Apply Android overrides (MainActivity + share intent)
-        # gen/android 是 init 现生成的，仓库里只存覆盖用的两个文件，这里拷进去
+      - name: Apply Android overrides (MainActivity + 分享 intent + 网络权限)
+        # gen/android 是 init 现生成的，仓库里只存覆盖用的文件，这里打进去
         run: |
           set -e
           PKG_DIR="src-tauri/gen/android/app/src/main/java/com/youfeat/scripteditor"
@@ -83,8 +83,15 @@ jobs:
           m = pathlib.Path("src-tauri/gen/android/app/src/main/AndroidManifest.xml")
           s = m.read_text(encoding="utf-8")
           frag = pathlib.Path("android/AndroidManifest.intent.xml").read_text(encoding="utf-8")
+          perms = pathlib.Path("android/AndroidManifest.permissions.xml").read_text(encoding="utf-8")
+          changed = False
           if "android.intent.action.SEND" not in s:
               s = s.replace("</activity>", frag + "        </activity>", 1)
+              changed = True
+          if "ACCESS_WIFI_STATE" not in s:
+              s = s.replace("<application", perms + "\n    <application", 1)
+              changed = True
+          if changed:
               m.write_text(s, encoding="utf-8")
           print(s)
           PY

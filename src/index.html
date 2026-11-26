@@ -190,6 +190,40 @@ footer .msg{color:var(--accent)}
 /* 最近打开 */
 #recentBox{display:flex; flex-wrap:wrap; gap:8px; justify-content:center; max-width:76vw}
 #recentBox .lab{width:100%; text-align:center; font-size:12px; color:var(--fg2)}
+
+/* 局域网面板 */
+#lanToggle{position:fixed; right:0; top:44%; transform:translateY(-50%); z-index:60;
+  width:28px; height:72px; border:1px solid var(--line); border-right:0;
+  border-radius:9px 0 0 9px; background:var(--bg2); color:var(--fg2);
+  cursor:pointer; font-size:14px; line-height:1; display:flex; align-items:center; justify-content:center}
+#lanToggle:hover{color:var(--accent); border-color:var(--accent)}
+.lanPanel{position:fixed; right:10px; top:54px; width:344px; max-height:76vh; z-index:61;
+  display:flex; flex-direction:column; gap:7px; padding:10px; font-size:13px;
+  background:var(--bg2); border:1px solid var(--line); border-radius:12px;
+  box-shadow:0 14px 36px rgba(0,0,0,.45)}
+.lanPanel.hidden{display:none}
+.lanHead{display:flex; align-items:center; justify-content:space-between; font-weight:600}
+.lanHead button{border:0; background:transparent; color:var(--fg2); cursor:pointer; font-size:17px; line-height:1}
+.lanHead button:hover{color:var(--fg)}
+.lanPeers{display:flex; flex-wrap:wrap; gap:6px; max-height:92px; overflow:auto}
+.lanPeers button{padding:4px 9px; border-radius:999px; border:1px solid var(--line);
+  background:var(--bg); color:var(--fg2); cursor:pointer; font-size:12px}
+.lanPeers button.on{border-color:var(--accent); color:var(--accent)}
+.lanLog{flex:1; min-height:130px; overflow:auto; padding:6px; display:flex; flex-direction:column;
+  gap:6px; background:var(--bg); border:1px solid var(--line); border-radius:8px}
+.lanLog .m{max-width:92%; padding:5px 8px; border-radius:8px; background:var(--bg2);
+  word-break:break-word; line-height:1.5}
+.lanLog .m.me{align-self:flex-end; background:color-mix(in srgb, var(--accent) 18%, var(--bg2))}
+.lanLog .m.sys{color:var(--fg2); font-size:12px; background:transparent; padding:0}
+.lanLog .m .act{margin-left:6px; padding:1px 6px; font-size:12px; border-radius:5px;
+  border:1px solid var(--line); background:var(--bg2); color:var(--fg2); cursor:pointer}
+.lanRow{display:flex; gap:6px}
+.lanRow input{flex:1; min-width:0; padding:6px 8px; border-radius:7px; border:1px solid var(--line);
+  background:var(--bg); color:var(--fg); font-size:13px}
+.lanFoot{display:flex; gap:6px}
+.lanFoot button{flex:1; padding:5px 8px; border-radius:7px; border:1px solid var(--line);
+  background:var(--bg); color:var(--fg2); cursor:pointer; font-size:12px}
+.lanFoot button.on{border-color:var(--accent); color:var(--accent)}
 </style>
 </head>
 <body>
@@ -267,6 +301,26 @@ footer .msg{color:var(--accent)}
   <span class="msg" id="msg"></span>
   <span class="hint">双击任意文字或单元格改 · 悬停行首 × 删行 · Ctrl+Z 撤销 · Ctrl+S 保存</span>
 </footer>
+
+<!-- 局域网互传：右侧按钮 + 右上角聊天窗 -->
+<button id="lanToggle" title="局域网：识别同一 WiFi 下的其他设备（端口 1298）">⇄</button>
+<aside id="lanPanel" class="lanPanel hidden">
+  <div class="lanHead">
+    <span>局域网 · 1298</span>
+    <button id="lanClose" title="收起">×</button>
+  </div>
+  <div class="hint" id="lanMe">正在识别本机…</div>
+  <div class="lanPeers" id="lanPeers"><span class="hint">正在搜索同一网络下的设备…</span></div>
+  <div class="lanLog" id="lanLog"></div>
+  <div class="lanRow">
+    <input id="lanInput" placeholder="发消息给对方…">
+    <button id="lanSendText">发送</button>
+  </div>
+  <div class="lanFoot">
+    <button id="lanSendDoc" title="把当前打开的文件内容发过去">发送当前文件</button>
+    <button id="lanSync" title="打开后：每次自动保存都把最新内容推给对方">自动同步：关</button>
+  </div>
+</aside>
 
 <script>
 (function(){
@@ -346,6 +400,7 @@ async function doAutosave(){
     const d = new Date();
     const hm = String(d.getHours()).padStart(2,'0') + ':' + String(d.getMinutes()).padStart(2,'0');
     setState('已自动保存 ' + hm, 'ok');
+    lanSyncPush();
   } catch(e){
     setState('自动保存失败', 'warn');
   } finally {
@@ -415,6 +470,170 @@ async function checkShared(){
     toast('已打开分享的文件');
   } catch(e){ toast('分享的文件读取失败'); }
 }
+
+/* ───────── 局域网（同网段识别 / 聊天 / 传文件 / 文档同步） ───────── */
+const LAN = { ready: false, id: '', name: '', port: 1298, peers: [], to: null, sync: false, timer: null };
+let lanSkipPush = false;
+
+function lanAddLog(html, cls){
+  const box = $('#lanLog');
+  const d = document.createElement('div');
+  d.className = 'm ' + (cls || '');
+  d.innerHTML = html;
+  box.appendChild(d);
+  box.scrollTop = box.scrollHeight;
+}
+const lanSys = t => lanAddLog(esc(t), 'sys');
+
+function lanSetPanel(show){
+  $('#lanPanel').classList.toggle('hidden', !show);
+  if (show) lanRenderPeers();
+}
+$('#lanToggle').onclick = () => lanSetPanel($('#lanPanel').classList.contains('hidden'));
+$('#lanClose').onclick = () => lanSetPanel(false);
+
+function lanRenderPeers(){
+  const box = $('#lanPeers');
+  const list = LAN.peers || [];
+  if (!list.length){
+    box.innerHTML = '<span class="hint">还没搜到：确认两边连的是同一个 WiFi、软件都开着</span>';
+    return;
+  }
+  box.innerHTML = list.map(p =>
+    '<button data-peer="'+esc(p.id)+'" class="'+(LAN.to === p.id ? 'on' : '')+'" title="'+esc(p.ip)+'">'+esc(p.name)+'</button>'
+  ).join('');
+  box.querySelectorAll('[data-peer]').forEach(b => b.onclick = () => {
+    LAN.to = b.dataset.peer;
+    const p = list.find(x => x.id === LAN.to);
+    lanSys('已选中 ' + (p ? p.name : '设备'));
+    lanRenderPeers();
+  });
+}
+
+async function lanPoll(){
+  if (!LAN.ready) return;
+  try{
+    LAN.peers = await TAURI.core.invoke('lan_peers');
+    if (LAN.to && !LAN.peers.some(p => p.id === LAN.to)){
+      LAN.to = null;
+      lanSys('对方已离线');
+    }
+    lanRenderPeers();
+  }catch(e){}
+}
+
+function lanNeedPeer(){
+  if (!LAN.ready){ lanSys('局域网模块没启动，检查一下端口 1298 是否被占用'); return null; }
+  if (!LAN.to){ lanSys('先在上面选一台设备'); return null; }
+  return LAN.to;
+}
+
+async function lanSendText(){
+  const input = $('#lanInput');
+  const text = input.value.trim();
+  if (!text) return;
+  const to = lanNeedPeer(); if (!to) return;
+  try{
+    await TAURI.core.invoke('lan_send', { to, kind: 'text', name: '', text });
+    lanAddLog(esc(text), 'me');
+    input.value = '';
+  }catch(e){ lanSys('发送失败：' + e); }
+}
+
+function currentDocName(){
+  return FILE_NAME === '未打开文件' ? '未命名.md' : FILE_NAME;
+}
+
+async function lanSendDoc(){
+  const to = lanNeedPeer(); if (!to) return;
+  if (!LINES.length){ lanSys('现在没有内容可发'); return; }
+  try{
+    await TAURI.core.invoke('lan_send', { to, kind: 'doc', name: currentDocName(), text: LINES.join('\n') });
+    lanSys('已把「' + currentDocName() + '」发过去');
+  }catch(e){ lanSys('发送失败：' + e); }
+}
+
+/* 自动同步：每次自动保存后把全文推给选中的设备 */
+function lanSyncPush(){
+  if (lanSkipPush){ lanSkipPush = false; return; }
+  if (!LAN.sync || !LAN.to || !LAN.ready || !LINES.length) return;
+  TAURI.core.invoke('lan_send', {
+    to: LAN.to, kind: 'doc', name: currentDocName(), text: LINES.join('\n')
+  }).catch(() => {});
+}
+
+function lanApply(p){
+  const text = String(p.text || '');
+  LINES = text.replace(/\r\n?/g, '\n').split('\n');
+  BLOCKS = parseBlocks(LINES);
+  $('#src').value = LINES.join('\n');
+  const st = $('#doc').scrollTop;
+  renderDoc();
+  $('#doc').scrollTop = st;
+  updateStat();
+  if (FILE_PATH){ lanSkipPush = true; doAutosave(); }
+}
+
+function lanLogWithButton(who, text, label, onClick){
+  const row = document.createElement('div');
+  row.className = 'm';
+  row.innerHTML = '<b>' + esc(who) + '</b> ' + text + '<button class="act">' + label + '</button>';
+  row.querySelector('.act').onclick = onClick;
+  $('#lanLog').appendChild(row);
+  $('#lanLog').scrollTop = $('#lanLog').scrollHeight;
+}
+
+function lanOnMessage(p){
+  const who = p.fromName || '对方';
+  if (p.kind === 'text'){
+    lanAddLog('<b>' + esc(who) + '</b><br>' + esc(String(p.text || '')));
+    return;
+  }
+  if (p.kind === 'doc'){
+    const name = p.name || '未命名.md';
+    if (LAN.sync && name === currentDocName()){
+      lanApply(p);
+      lanSys('已接收 ' + who + ' 的「' + name + '」最新内容');
+      return;
+    }
+    lanLogWithButton(who, '发来文档「' + esc(name) + '」', '打开', () => {
+      FILE_PATH = null;
+      loadText(String(p.text || ''), name);
+    });
+    return;
+  }
+  if (p.kind === 'file'){
+    lanLogWithButton(who, '发来文件「' + esc(p.name || '文件') + '」' +
+      (p.path ? '<div class="hint">已存到 ' + esc(p.path) + '</div>' : ''), '打开', () => {
+      FILE_PATH = p.path || null;
+      loadText(String(p.text || ''), p.name || '收到.txt');
+    });
+  }
+}
+
+async function lanInit(){
+  if (!TAURI){ $('#lanToggle').style.display = 'none'; return; }
+  try{
+    const info = await TAURI.core.invoke('lan_info');
+    LAN.ready = true; LAN.id = info.id; LAN.name = info.name; LAN.port = info.port;
+    $('#lanMe').textContent = '本机：' + info.name + ' · 端口 ' + info.port;
+    await TAURI.event.listen('lan-message', ev => lanOnMessage(ev.payload || {}));
+    LAN.timer = setInterval(lanPoll, 2000);
+    lanPoll();
+  }catch(e){
+    $('#lanToggle').style.display = 'none';
+  }
+}
+
+$('#lanSendText').onclick = lanSendText;
+$('#lanSendDoc').onclick = lanSendDoc;
+$('#lanInput').addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); lanSendText(); } });
+$('#lanSync').onclick = () => {
+  LAN.sync = !LAN.sync;
+  $('#lanSync').classList.toggle('on', LAN.sync);
+  $('#lanSync').textContent = LAN.sync ? '自动同步：开' : '自动同步：关';
+  lanSys(LAN.sync ? '自动同步已开：每次保存都会推给选中的设备' : '自动同步已关');
+};
 
 /* ───────── 状态 ───────── */
 let LINES = [];            // 源码行
@@ -1025,8 +1244,9 @@ if (SAMPLE && /[?&]demo=1/.test(location.search)){
   loadText(SAMPLE, '示例.md');
 }
 
-/* 启动：恢复上次打开的文件 / 接收分享进来的文件 */
+/* 启动：恢复上次打开的文件 / 接收分享进来的文件 / 连局域网 */
 restoreLast();
+lanInit();
 if (IS_ANDROID){
   checkShared();
   setInterval(checkShared, 2500);

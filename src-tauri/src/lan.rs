@@ -1,0 +1,310 @@
+// 局域网互传：UDP 1298 广播发现同网段的其他「脚本编辑器」，TCP 1298 传文字 / 文件 / 文档同步。
+// 桌面（Windows/macOS/Linux）和安卓走同一套代码，安卓只是保存目录不同。
+
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    io::{BufRead, BufReader, Read, Write},
+    net::{SocketAddr, TcpListener, TcpStream, UdpSocket},
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    thread,
+    time::{Duration, Instant},
+};
+use tauri::{AppHandle, Emitter, Manager};
+
+pub const PORT: u16 = 1298;
+const APP_TAG: &str = "scripteditor";
+const BEACON_EVERY: Duration = Duration::from_secs(3);
+const PEER_TTL: Duration = Duration::from_secs(14);
+const MAX_BODY: usize = 64 * 1024 * 1024;
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Peer {
+    pub id: String,
+    pub name: String,
+    pub ip: String,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Beacon {
+    app: String,
+    id: String,
+    name: String,
+    port: u16,
+}
+
+#[derive(Deserialize)]
+struct Header {
+    #[serde(rename = "type")]
+    kind: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    size: usize,
+    #[serde(default)]
+    from: String,
+    #[serde(default)]
+    from_name: String,
+}
+
+#[derive(Clone)]
+pub struct Lan {
+    pub id: String,
+    pub name: String,
+    peers: Arc<Mutex<HashMap<String, (Peer, Instant)>>>,
+}
+
+impl Lan {
+    pub fn new() -> Self {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let name = if cfg!(target_os = "android") {
+            "安卓设备".to_string()
+        } else {
+            std::env::var("COMPUTERNAME")
+                .or_else(|_| std::env::var("HOSTNAME"))
+                .unwrap_or_else(|_| "电脑".to_string())
+        };
+        Self {
+            id: format!("se-{nanos:x}"),
+            name,
+            peers: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    fn snapshot(&self) -> Vec<Peer> {
+        let mut v: Vec<Peer> = self
+            .peers
+            .lock()
+            .map(|g| g.values().map(|(p, _)| p.clone()).collect())
+            .unwrap_or_default();
+        v.sort_by(|a, b| a.name.cmp(&b.name));
+        v
+    }
+
+    fn upsert(&self, peer: Peer) {
+        if let Ok(mut g) = self.peers.lock() {
+            g.insert(peer.id.clone(), (peer, Instant::now()));
+        }
+    }
+
+    fn find(&self, id: &str) -> Option<Peer> {
+        self.peers
+            .lock()
+            .ok()
+            .and_then(|g| g.get(id).map(|(p, _)| p.clone()))
+    }
+
+    fn gc(&self) {
+        if let Ok(mut g) = self.peers.lock() {
+            g.retain(|_, (_, t)| t.elapsed() < PEER_TTL);
+        }
+    }
+}
+
+fn bind_udp() -> Option<UdpSocket> {
+    for _ in 0..3 {
+        if let Ok(s) = UdpSocket::bind(("0.0.0.0", PORT)) {
+            return Some(s);
+        }
+        thread::sleep(Duration::from_millis(400));
+    }
+    None
+}
+
+fn bind_tcp() -> Option<TcpListener> {
+    for _ in 0..6 {
+        if let Ok(l) = TcpListener::bind(("0.0.0.0", PORT)) {
+            return Some(l);
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+    None
+}
+
+/// 启动发现广播 + TCP 接收，两个线程都是后台常驻
+pub fn start(app: AppHandle, lan: &Lan) {
+    let (l1, l2) = (lan.clone(), lan.clone());
+
+    thread::spawn(move || {
+        let sock = match bind_udp() {
+            Some(s) => s,
+            None => return,
+        };
+        let _ = sock.set_broadcast(true);
+        let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
+
+        let beacon_bytes = || {
+            serde_json::to_vec(&Beacon {
+                app: APP_TAG.to_string(),
+                id: l1.id.clone(),
+                name: l1.name.clone(),
+                port: PORT,
+            })
+            .unwrap_or_default()
+        };
+
+        let mut last = Instant::now() - BEACON_EVERY;
+        let mut buf = [0u8; 1024];
+        loop {
+            if last.elapsed() >= BEACON_EVERY {
+                last = Instant::now();
+                let b = beacon_bytes();
+                let _ = sock.send_to(&b, ("255.255.255.255", PORT));
+                for p in l1.snapshot() {
+                    let _ = sock.send_to(&b, (p.ip.as_str(), PORT));
+                }
+                l1.gc();
+            }
+            if let Ok((n, src)) = sock.recv_from(&mut buf) {
+                if let Ok(b) = serde_json::from_slice::<Beacon>(&buf[..n]) {
+                    if b.app == APP_TAG && b.id != l1.id {
+                        l1.upsert(Peer {
+                            id: b.id,
+                            name: b.name,
+                            ip: src.ip().to_string(),
+                        });
+                    }
+                }
+            }
+        }
+    });
+
+    thread::spawn(move || {
+        let listener = match bind_tcp() {
+            Some(l) => l,
+            None => return,
+        };
+        for stream in listener.incoming().flatten() {
+            let app = app.clone();
+            let lan = l2.clone();
+            thread::spawn(move || {
+                let _ = handle_conn(app, &lan, stream);
+            });
+        }
+    });
+}
+
+fn handle_conn(app: AppHandle, lan: &Lan, stream: TcpStream) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(30)));
+    let addr = stream.peer_addr().ok();
+
+    let mut reader = BufReader::new(stream.try_clone()?);
+    let mut line = String::new();
+    reader.read_line(&mut line)?;
+    let h: Header = match serde_json::from_str(line.trim()) {
+        Ok(h) => h,
+        Err(_) => return Ok(()),
+    };
+    if h.size > MAX_BODY {
+        return Ok(());
+    }
+    let mut body = vec![0u8; h.size];
+    reader.read_exact(&mut body)?;
+
+    // 让发件方也出现在对端列表里
+    if !h.from.is_empty() {
+        if let Some(a) = addr {
+            lan.upsert(Peer {
+                id: h.from.clone(),
+                name: if h.from_name.is_empty() {
+                    "对方".to_string()
+                } else {
+                    h.from_name.clone()
+                },
+                ip: a.ip().to_string(),
+            });
+        }
+    }
+
+    let text = String::from_utf8_lossy(&body).into_owned();
+    let path = if h.kind == "file" {
+        save_incoming(&app, &h.name, &body)
+    } else {
+        None
+    };
+
+    let _ = app.emit(
+        "lan-message",
+        serde_json::json!({
+            "from": h.from,
+            "fromName": h.from_name,
+            "kind": h.kind,
+            "name": h.name,
+            "text": text,
+            "path": path,
+        }),
+    );
+    Ok(())
+}
+
+fn save_incoming(app: &AppHandle, name: &str, bytes: &[u8]) -> Option<String> {
+    let safe = name.replace(['/', '\\', ':', '*', '?', '"', '<', '>'], "_");
+    let dir: PathBuf = if cfg!(target_os = "android") {
+        app.path().app_data_dir().ok()?.join("recv")
+    } else {
+        let home = std::env::var("USERPROFILE")
+            .or_else(|_| std::env::var("HOME"))
+            .ok()?;
+        PathBuf::from(home).join("Downloads").join("ScriptEditor-接收")
+    };
+    std::fs::create_dir_all(&dir).ok()?;
+    let file = dir.join(if safe.is_empty() {
+        "收到.txt".to_string()
+    } else {
+        safe
+    });
+    std::fs::write(&file, bytes).ok()?;
+    Some(file.to_string_lossy().to_string())
+}
+
+/* ───────── 给前端的命令 ───────── */
+
+#[tauri::command]
+pub fn lan_info(lan: tauri::State<'_, Lan>) -> serde_json::Value {
+    serde_json::json!({ "id": lan.id, "name": lan.name, "port": PORT })
+}
+
+#[tauri::command]
+pub fn lan_peers(lan: tauri::State<'_, Lan>) -> Vec<Peer> {
+    lan.snapshot()
+}
+
+/// kind: text（聊天文字）/ doc（当前编辑中的文档）/ file（文件内容）
+#[tauri::command]
+pub fn lan_send(
+    lan: tauri::State<'_, Lan>,
+    to: String,
+    kind: String,
+    name: String,
+    text: String,
+) -> Result<(), String> {
+    let peer = lan.find(&to).ok_or_else(|| "对方已离线，等它重新出现再试".to_string())?;
+    let addr: SocketAddr = format!("{}:{}", peer.ip, PORT)
+        .parse()
+        .map_err(|_| "对方地址不合法".to_string())?;
+    let mut stream =
+        TcpStream::connect_timeout(&addr, Duration::from_secs(8)).map_err(|e| format!("连不上对方：{e}"))?;
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(20)));
+
+    let body = text.as_bytes();
+    let header = serde_json::json!({
+        "type": kind,
+        "name": name,
+        "size": body.len(),
+        "from": lan.id,
+        "from_name": lan.name,
+    })
+    .to_string();
+
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(b"\n"))
+        .and_then(|_| stream.write_all(body))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("发送失败：{e}"))?;
+    Ok(())
+}

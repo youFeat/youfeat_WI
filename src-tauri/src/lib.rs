@@ -3,6 +3,9 @@
 // 前端页面在普通浏览器中打开时会自动退化为浏览器自身的文件 API。
 
 use std::sync::Mutex;
+use tauri::Manager;
+
+mod lan;
 
 /// 安卓端由「分享 / 用其他应用打开」启动时，MainActivity 会通过 JNI 把
 /// 它复制到应用私有目录后的绝对路径塞进这里，前端启动后轮询取走。
@@ -52,10 +55,20 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_fs::init())
+        .setup(|app| {
+            // 局域网互传：UDP 1298 发现 + TCP 1298 收发
+            let lan = lan::Lan::new();
+            lan::start(app.handle().clone(), &lan);
+            app.manage(lan);
+            Ok(())
+        })
         .invoke_handler(tauri::generate_handler![
             read_text_file,
             write_text_file,
-            take_shared_file
+            take_shared_file,
+            lan::lan_info,
+            lan::lan_peers,
+            lan::lan_send
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
