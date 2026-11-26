@@ -111,6 +111,14 @@ pub fn run() {
             lan::lan_peers,
             lan::lan_send
         ])
-        .run(tauri::generate_context!())
-        .expect("error while running tauri application");
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // 关闭软件时告诉同一网络里的其他设备「我下线了」
+            if let tauri::RunEvent::Exit = event {
+                if let Some(lan) = app.try_state::<lan::Lan>() {
+                    lan.say_goodbye();
+                }
+            }
+        });
 }

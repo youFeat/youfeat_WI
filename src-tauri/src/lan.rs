@@ -15,8 +15,8 @@ use tauri::{AppHandle, Emitter, Manager};
 
 pub const PORT: u16 = 1298;
 const APP_TAG: &str = "scripteditor";
-const BEACON_EVERY: Duration = Duration::from_secs(3);
-const PEER_TTL: Duration = Duration::from_secs(14);
+const BEACON_EVERY: Duration = Duration::from_secs(2);
+const PEER_TTL: Duration = Duration::from_secs(6);
 const MAX_BODY: usize = 64 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -32,6 +32,9 @@ struct Beacon {
     id: String,
     name: String,
     port: u16,
+    /// true 表示「我要下线了」，收到就立刻移除
+    #[serde(default)]
+    bye: bool,
 }
 
 #[derive(Deserialize)]
@@ -53,6 +56,8 @@ pub struct Lan {
     pub id: String,
     pub name: String,
     peers: Arc<Mutex<HashMap<String, (Peer, Instant)>>>,
+    /// 发现线程里绑定好的 UDP socket，退出时借它广播「下线」
+    udp: Arc<Mutex<Option<Arc<UdpSocket>>>>,
 }
 
 impl Lan {
@@ -72,6 +77,33 @@ impl Lan {
             id: format!("se-{nanos:x}"),
             name,
             peers: Arc::new(Mutex::new(HashMap::new())),
+            udp: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn beacon(&self, bye: bool) -> Vec<u8> {
+        serde_json::to_vec(&Beacon {
+            app: APP_TAG.to_string(),
+            id: self.id.clone(),
+            name: self.name.clone(),
+            port: PORT,
+            bye,
+        })
+        .unwrap_or_default()
+    }
+
+    /// 关闭软件前调用：广播「下线」，让别的设备立刻把自己移出列表
+    pub fn say_goodbye(&self) {
+        let sock = self.udp.lock().ok().and_then(|g| g.clone());
+        if let Some(sock) = sock {
+            let b = self.beacon(true);
+            for _ in 0..2 {
+                let _ = sock.send_to(&b, ("255.255.255.255", PORT));
+                for p in self.snapshot() {
+                    let _ = sock.send_to(&b, (p.ip.as_str(), PORT));
+                }
+                thread::sleep(Duration::from_millis(60));
+            }
         }
     }
 
@@ -88,6 +120,12 @@ impl Lan {
     fn upsert(&self, peer: Peer) {
         if let Ok(mut g) = self.peers.lock() {
             g.insert(peer.id.clone(), (peer, Instant::now()));
+        }
+    }
+
+    fn remove(&self, id: &str) {
+        if let Ok(mut g) = self.peers.lock() {
+            g.remove(id);
         }
     }
 
@@ -135,24 +173,21 @@ pub fn start(app: AppHandle, lan: &Lan) {
             None => return,
         };
         let _ = sock.set_broadcast(true);
-        let _ = sock.set_read_timeout(Some(Duration::from_secs(1)));
+        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
 
-        let beacon_bytes = || {
-            serde_json::to_vec(&Beacon {
-                app: APP_TAG.to_string(),
-                id: l1.id.clone(),
-                name: l1.name.clone(),
-                port: PORT,
-            })
-            .unwrap_or_default()
-        };
+        // 把 socket 留给 say_goodbye 用
+        if let Ok(clone) = sock.try_clone() {
+            if let Ok(mut g) = l1.udp.lock() {
+                *g = Some(Arc::new(clone));
+            }
+        }
 
         let mut last = Instant::now() - BEACON_EVERY;
         let mut buf = [0u8; 1024];
         loop {
             if last.elapsed() >= BEACON_EVERY {
                 last = Instant::now();
-                let b = beacon_bytes();
+                let b = l1.beacon(false);
                 let _ = sock.send_to(&b, ("255.255.255.255", PORT));
                 for p in l1.snapshot() {
                     let _ = sock.send_to(&b, (p.ip.as_str(), PORT));
@@ -162,11 +197,15 @@ pub fn start(app: AppHandle, lan: &Lan) {
             if let Ok((n, src)) = sock.recv_from(&mut buf) {
                 if let Ok(b) = serde_json::from_slice::<Beacon>(&buf[..n]) {
                     if b.app == APP_TAG && b.id != l1.id {
-                        l1.upsert(Peer {
-                            id: b.id,
-                            name: b.name,
-                            ip: src.ip().to_string(),
-                        });
+                        if b.bye {
+                            l1.remove(&b.id);
+                        } else {
+                            l1.upsert(Peer {
+                                id: b.id,
+                                name: b.name,
+                                ip: src.ip().to_string(),
+                            });
+                        }
                     }
                 }
             }

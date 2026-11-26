@@ -532,7 +532,12 @@ function lanRenderPeers(){
 async function lanPoll(){
   if (!LAN.ready) return;
   try{
-    LAN.peers = await TAURI.core.invoke('lan_peers');
+    const list = await TAURI.core.invoke('lan_peers');
+    const prev = new Map((LAN.peers || []).map(p => [p.id, p.name]));
+    const next = new Map((list || []).map(p => [p.id, p.name]));
+    for (const [id, name] of next) if (!prev.has(id)) lanSys(name + ' 上线');
+    for (const [id, name] of prev) if (!next.has(id)) lanSys(name + ' 下线');
+    LAN.peers = list || [];
     if (LAN.to && !LAN.peers.some(p => p.id === LAN.to)){
       LAN.to = null;
       lanSys('对方已离线');
@@ -662,7 +667,7 @@ async function lanInit(){
     LAN.ready = true; LAN.id = info.id; LAN.name = info.name; LAN.port = info.port;
     $('#lanMe').textContent = '本机：' + info.name + ' · 端口 ' + info.port;
     await TAURI.event.listen('lan-message', ev => lanOnMessage(ev.payload || {}));
-    LAN.timer = setInterval(lanPoll, 2000);
+    LAN.timer = setInterval(lanPoll, 1000);
     lanPoll();
   }catch(e){
     $('#lanMe').textContent = '局域网模块没起来：' + (e && e.message ? e.message : e);
