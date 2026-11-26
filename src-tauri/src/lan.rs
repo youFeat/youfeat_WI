@@ -546,7 +546,7 @@ fn open_read(app: &AppHandle, path: &str) -> std::io::Result<std::fs::File> {
             use tauri_plugin_fs::{FsExt, OpenOptions};
             let mut opts = OpenOptions::new();
             opts.read(true);
-            return app.fs().open(path, opts);
+            return app.fs().open(fs_path(path)?, opts);
         }
         #[cfg(not(target_os = "android"))]
         {
@@ -558,6 +558,11 @@ fn open_read(app: &AppHandle, path: &str) -> std::io::Result<std::fs::File> {
     }
     let _ = app;
     std::fs::File::open(path)
+}
+
+fn fs_path(path: &str) -> std::io::Result<tauri_plugin_fs::FilePath> {
+    use std::str::FromStr;
+    tauri_plugin_fs::FilePath::from_str(path).map_err(|e| std::io::Error::other(format!("地址不合法：{e:?}")))
 }
 
 /// 安卓：把收到的临时文件写进 SAF 选的 content:// 目标（流式拷贝，不进 JS 内存）
@@ -572,7 +577,7 @@ pub fn lan_save_uri(app: AppHandle, temp: String, dest: String) -> Result<(), St
         opts.write(true);
         let mut dst = app
             .fs()
-            .open(&dest, opts)
+            .open(fs_path(&dest)?, opts)
             .map_err(|e| format!("打不开保存位置：{e}"))?;
         std::io::copy(&mut src, &mut dst).map_err(|e| format!("写入失败：{e}"))?;
         dst.flush().map_err(|e| format!("写入失败：{e}"))?;
