@@ -317,7 +317,10 @@ footer .msg{color:var(--accent)}
     <button id="lanSendText">发送</button>
   </div>
   <div class="lanFoot">
-    <button id="lanSendDoc" title="把当前打开的文件内容发过去">发送当前文件</button>
+    <button id="lanSendDoc" title="把当前打开的文件内容发过去">发送当前</button>
+    <button id="lanSendFile" title="选任意文本文件发过去">发送其他文件</button>
+  </div>
+  <div class="lanFoot">
     <button id="lanSync" title="打开后：每次自动保存都把最新内容推给对方">自动同步：关</button>
   </div>
 </aside>
@@ -494,6 +497,10 @@ $('#lanClose').onclick = () => lanSetPanel(false);
 
 function lanRenderPeers(){
   const box = $('#lanPeers');
+  if (!TAURI){
+    box.innerHTML = '<span class="hint">浏览器里搜不到设备，装客户端（APK / EXE）才有</span>';
+    return;
+  }
   const list = LAN.peers || [];
   if (!list.length){
     box.innerHTML = '<span class="hint">还没搜到：确认两边连的是同一个 WiFi、软件都开着</span>';
@@ -551,6 +558,25 @@ async function lanSendDoc(){
     await TAURI.core.invoke('lan_send', { to, kind: 'doc', name: currentDocName(), text: LINES.join('\n') });
     lanSys('已把「' + currentDocName() + '」发过去');
   }catch(e){ lanSys('发送失败：' + e); }
+}
+
+/* 发送任意文本文件（不限于当前打开的那个） */
+async function lanSendFile(){
+  if (!TAURI){ lanSys('浏览器里发不了，装客户端'); return; }
+  const to = lanNeedPeer(); if (!to) return;
+  try{
+    const p = await dlgOpen({
+      multiple: false,
+      filters: [{ name: '文本文件', extensions: ['md','markdown','txt','json','csv','log','html','xml','yml','yaml'] }]
+    });
+    if (!p) return;
+    const name = baseName(p);
+    const text = String(p).indexOf('content://') === 0
+      ? await fsRead(p)
+      : await TAURI.core.invoke('read_text_file', { path: p });
+    await TAURI.core.invoke('lan_send', { to, kind: 'file', name, text });
+    lanSys('已发送「' + name + '」（' + text.length + ' 字）');
+  }catch(e){ lanSys('发送失败：' + (e && e.message ? e.message : e)); }
 }
 
 /* 自动同步：每次自动保存后把全文推给选中的设备 */
@@ -612,7 +638,13 @@ function lanOnMessage(p){
 }
 
 async function lanInit(){
-  if (!TAURI){ $('#lanToggle').style.display = 'none'; return; }
+  if (!TAURI){
+    // 浏览器预览：按钮留着，但局域网要靠客户端里的 Rust 端起 UDP/TCP
+    $('#lanMe').textContent = '浏览器预览：局域网收发要在客户端里跑（端口 1298）';
+    $('#lanPeers').innerHTML = '<span class="hint">浏览器里搜不到设备，装客户端（APK / EXE）才有</span>';
+    lanSys('当前是浏览器预览，聊天窗样子能看到，收发要装客户端');
+    return;
+  }
   try{
     const info = await TAURI.core.invoke('lan_info');
     LAN.ready = true; LAN.id = info.id; LAN.name = info.name; LAN.port = info.port;
@@ -621,12 +653,13 @@ async function lanInit(){
     LAN.timer = setInterval(lanPoll, 2000);
     lanPoll();
   }catch(e){
-    $('#lanToggle').style.display = 'none';
+    $('#lanMe').textContent = '局域网模块没起来：' + (e && e.message ? e.message : e);
   }
 }
 
 $('#lanSendText').onclick = lanSendText;
 $('#lanSendDoc').onclick = lanSendDoc;
+$('#lanSendFile').onclick = lanSendFile;
 $('#lanInput').addEventListener('keydown', e => { if (e.key === 'Enter'){ e.preventDefault(); lanSendText(); } });
 $('#lanSync').onclick = () => {
   LAN.sync = !LAN.sync;
